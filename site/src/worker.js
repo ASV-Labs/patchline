@@ -9,6 +9,7 @@ const SITE = "https://patchline.asv-labs.com";
 const EMAIL_DAILY_CAP = 90; // Resend free plan: 100/day; keep headroom
 const MAX_STACK_BODY = 32 * 1024;
 const MAX_STACK_PKGS = 300;
+const HERO_FRAMES = { d: 96, m: 72 }; // scroll-hero frame counts in public/hero/{d,m}/NNN.webp
 const OSV_BATCH = "https://api.osv.dev/v1/querybatch";
 
 const CFG_KEYS = ["EMAIL_FROM", "POSTAL_ADDRESS", "SPONSOR_PAYMENT_LINK", "TURNSTILE_SITEKEY", "CF_BEACON_TOKEN"];
@@ -142,14 +143,20 @@ async function home(env, url) {
   const recent = idx.advisories.slice(0, 14);
   const subscribed = url.searchParams.get("s");
 
+  const pk = esc(String(countPackages(idx)));
   const body = `
-<section class="masthead wrap">
-  <p class="dateline"><span><a href="/today">${esc(fmtDate(latestDate || ptDate()))}</a></span><span><a href="/today">Edition ${esc(String(dates.length || 1))}</a></span><span>${lastRun ? `Agent last ran <a href="/log">${esc(ago(lastRun.finished))}</a>` : "Agent not yet scheduled"}</span></p>
-  <h1 class="display">The security desk for apps built with AI.</h1>
-  <p class="lede">One AI agent watches <a href="https://github.com/ASV-Labs/patchline-data">${esc(String(countPackages(idx)))} packages</a> the vibe-coding stack ships: Next.js, Supabase, Stripe, the AI SDKs, MCP and more. It explains every new advisory in plain English and hands you the exact fix prompt for your coding agent.</p>
+${heroSection(pk, lastRun, idx)}
+
+<section class="wrap tool" id="stack-watch" aria-labelledby="sw-h" data-wdi-product-proof="runnable-dom" data-wdi-source-ref="ASV-Labs/patchline site/public/app.js component:stack-watch">
+  <div class="tool-head"><p class="eyebrow"><b>01</b> Stack Watch</p><h2 id="sw-h" class="section-h">What hits <em>your</em> app?</h2>
+  <p>Paste a <span class="mono">package-lock.json</span>, <span class="mono">package.json</span> or <span class="mono">requirements.txt</span>. It's parsed in your browser. Only package names and versions are sent, checked live against OSV.dev, and nothing is stored.</p>
+  <p class="fine">Every hit links to a plain-English page with a fix prompt for your coding agent.</p></div>
+  ${stackForm()}
 </section>
 
-<section class="wrap lead-grid" aria-labelledby="lead-h">
+<section class="wrap desk" aria-labelledby="lead-h">
+  <p class="eyebrow"><b>02</b> On the desk ${esc(fmtDate(latestDate || ptDate()))}</p>
+  <div class="lead-grid">
   <article class="lead">
     <p class="kicker" id="lead-h">${brief && !brief.quiet ? "Today's lead" : "Most serious this fortnight"}</p>
     ${top ? `<h2 class="headline"><a href="/a/${encodeURIComponent(top.id)}">${esc(top.headline)}</a></h2>
@@ -162,34 +169,61 @@ async function home(env, url) {
     <p>${esc(check.why)}</p>
     <details><summary>Prompt for your coding agent</summary><pre class="prompt" id="check-prompt">${esc(check.prompt)}</pre><button class="copy" data-copy="check-prompt" type="button">Copy prompt</button></details>
   </aside>` : ""}
-</section>
-
-<section class="wrap tool" id="stack-watch" aria-labelledby="sw-h" data-wdi-product-proof="runnable-dom" data-wdi-source-ref="ASV-Labs/patchline site/public/app.js component:stack-watch">
-  <div class="tool-head"><p class="kicker">Stack Watch</p><h2 id="sw-h" class="section-h">What affects <em>your</em> app?</h2>
-  <p>Paste a <span class="mono">package-lock.json</span>, <span class="mono">package.json</span> or <span class="mono">requirements.txt</span>. It's parsed in your browser; only package names and versions are sent, checked against OSV.dev, and not stored.</p></div>
-  ${stackForm()}
+  </div>
 </section>
 
 <section class="wrap" aria-labelledby="recent-h">
-  <div class="row-head"><h2 id="recent-h" class="section-h">Latest advisories</h2><a class="more" href="/library">Full library (${idx.count}) →</a></div>
+  <div class="row-head"><div><p class="eyebrow"><b>03</b> The record</p><h2 id="recent-h" class="section-h">Latest advisories</h2></div><a class="more" href="/library">Full library (${idx.count}) →</a></div>
   ${advisoryTable(recent)}
 </section>
 
 <section class="wrap spine-wrap" aria-labelledby="how-h">
-  <h2 id="how-h" class="section-h">How the agent runs the desk</h2>
+  <p class="eyebrow"><b>04</b> How one agent runs the desk</p>
+  <h2 id="how-h" class="section-h">Four steps. <em>Every run public.</em></h2>
   <ol class="spine">
-    <li><span class="n">01</span><div><h3>Collect</h3><p>Four times a day a script pulls the OSV.dev feed, which carries the GitHub Advisory Database, for ${esc(String(countPackages(idx)))} watched packages, and flags anything on CISA's known-exploited list. No model involved.</p></div></li>
+    <li><span class="n">01</span><div><h3>Collect</h3><p>Four times a day a script pulls the OSV.dev feed, which carries the GitHub Advisory Database, for ${pk} watched packages, and flags anything on CISA's known-exploited list. No model involved.</p></div></li>
     <li><span class="n">02</span><div><h3>Write</h3><p>A Hermes agent with no tools reads each new advisory as data and writes a headline, a plain-English explanation and who's exposed. It never writes versions, links or fixes.</p></div></li>
     <li><span class="n">03</span><div><h3>Check</h3><p>A validator rejects links, code, commands, invented version numbers and urgency below what the data says. Rejected copy falls back to the facts alone, and the run log says why.</p></div></li>
-    <li><span class="n">04</span><div><h3>Publish</h3><p>Each run is a public commit. At 6 a.m. Pacific the brief goes out by email. ${lastRun ? `Last run: <a href="/log">${esc(ago(lastRun.finished))}</a>, ${esc(String(lastRun.written))} written, ${esc(String(lastRun.rejected))} rejected.` : ""}</p></div></li>
+    <li><span class="n">04</span><div><h3>Publish</h3><p>Each run is a public commit in <a href="https://github.com/${DATA_REPO}/commits/main">patchline-data</a>. At 6 a.m. Pacific the brief goes out by email. ${lastRun ? `Last run: <a href="/log">${esc(ago(lastRun.finished))}</a>, ${esc(String(lastRun.written))} written, ${esc(String(lastRun.rejected))} rejected.` : ""}</p></div></li>
   </ol>
 </section>
 
-<section class="wrap subscribe" id="subscribe" aria-labelledby="sub-h">
-  <div><h2 id="sub-h" class="section-h">The 6 a.m. brief</h2><p>One short email a day: anything new that hits the stack, the most serious open item, and one hardening check. Quiet days say so. Unsubscribe in one click.</p></div>
+<section class="subscribe" id="subscribe" aria-labelledby="sub-h"><div class="wrap subscribe-in">
+  <div><p class="eyebrow"><b>05</b> The 6 a.m. brief</p><h2 id="sub-h" class="section-h">Wake up to the fix.</h2><p>One short email a day: anything new that hits the stack, the most serious open item, and one hardening check. Quiet days say so. Unsubscribe in one click.</p></div>
   ${subscribeForm(env, subscribed)}
-</section>`;
+</div></section>`;
   return html(200, renderPage({ title: "Patchline: the security desk for apps built with AI", description: "Plain-English security advisories for the vibe-coding stack, a fix prompt for your coding agent, and a 6 a.m. brief. Run by one AI agent.", path: "/", body, env }));
+}
+
+function heroSection(pk, lastRun, idx) {
+  const kf = (n, alt, eager) => `<picture><source media="(max-width: 760px) and (orientation: portrait)" srcset="/hero/kf/m${n}.webp" width="900" height="1612"><img data-wdi-media-role="editorial-photography" data-wdi-provenance="generated still, Comfy Cloud (Nano Banana 2.1 + Kling v3), 2026-11-29; no product UI" src="/hero/kf/d${n}.webp" alt="${alt}" width="1600" height="893" ${eager ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async"></picture>`;
+  return `<script src="/hero-boot.js?v=2"></script>
+<section class="hero" id="hero" aria-label="What Patchline does" data-hero data-frames-d="${HERO_FRAMES.d}" data-frames-m="${HERO_FRAMES.m}">
+  <div class="hero-stage">
+    <picture class="hero-poster" aria-hidden="true"><source media="(max-width: 760px) and (orientation: portrait)" srcset="/hero/kf/m1.webp"><img data-wdi-media-role="editorial-photography" data-wdi-provenance="generated still, Comfy Cloud (Nano Banana 2.1 + Kling v3), 2026-11-29; no product UI" src="/hero/kf/d1.webp" alt="" width="1600" height="893" fetchpriority="high" decoding="async"></picture>
+    <div class="hero-frames" aria-hidden="true"><img data-wdi-media-role="editorial-photography" data-wdi-provenance="generated still, Comfy Cloud (Nano Banana 2.1 + Kling v3), 2026-11-29; no product UI" alt="" width="1600" height="894" decoding="async"><img data-wdi-media-role="editorial-photography" data-wdi-provenance="generated still, Comfy Cloud (Nano Banana 2.1 + Kling v3), 2026-11-29; no product UI" alt="" width="1600" height="894" decoding="async"></div>
+    <div class="hero-rail" aria-hidden="true"><i class="rail-fill"></i><i class="rail-dot r1"></i><i class="rail-dot r2"></i><i class="rail-dot r3"></i></div>
+    <div class="hero-chapter ch-1" data-ch="1">${kf(1, "A developer hunched over a monitor in red light at 2 a.m., hood up, face hidden", true)}<div class="wrap"><div class="hero-copy">
+      <p class="ch-label"><i></i><span data-n="01 / ">Exposure</span></p>
+      <h1>You shipped with AI. You inherited hundreds of packages.</h1>
+      <p class="hero-body">Next.js, Supabase, Stripe, the AI SDKs, MCP. When one of them gets a security hole, nobody tells you.</p>
+      <p class="hero-cue" aria-hidden="true">Scroll ↓</p>
+    </div></div></div>
+    <div class="hero-chapter ch-2" data-ch="2">${kf(2, "The same developer, hood down, upright in flat gray pre-dawn light, reading the screen", false)}<div class="wrap"><div class="hero-copy">
+      <p class="ch-label"><i></i><span data-n="02 / ">Triage</span></p>
+      <h2>One agent reads the feeds four times a day.</h2>
+      <p class="hero-body">It pulls new advisories from OSV.dev and CISA, writes each one up in plain English, and a validator checks its work. Every run is a public git commit.</p>
+    </div></div></div>
+    <div class="hero-chapter ch-3" data-ch="3">${kf(3, "The same developer, calm and composed in blue 6 a.m. light", false)}<div class="wrap"><div class="hero-copy">
+      <p class="ch-label"><i></i><span data-n="03 / ">Defense</span></p>
+      <h2>Wake up to the fix, not the fire.</h2>
+      <p class="hero-body">A 6 a.m. brief, and for every advisory a fix prompt for your coding agent, built from the advisory data and never invented by the model.</p>
+      <div class="hero-cta"><a class="button primary" href="#stack-watch">Check my stack</a><a class="button" href="#subscribe">Get the 6 a.m. brief</a></div>
+      <p class="hero-receipt"><a href="/library">${idx.count} advisories in the library</a>${lastRun ? ` · agent last ran <a href="/log">${esc(ago(lastRun.finished))}</a>` : ""} · <a href="https://github.com/${DATA_REPO}/commits/main">every run on GitHub</a></p>
+    </div></div></div>
+  </div>
+</section>
+<script src="/hero.js?v=2" defer></script>`;
 }
 
 function countPackages(idx) {
@@ -762,7 +796,7 @@ function notFound() {
 function withHeaders(res, url) {
   const r = new Response(res.body, res);
   const ts = "https://challenges.cloudflare.com";
-  r.headers.set("Content-Security-Policy", `default-src 'none'; script-src 'self' ${ts} https://static.cloudflareinsights.com; style-src 'self'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; frame-src ${ts}; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`);
+  r.headers.set("Content-Security-Policy", `default-src 'none'; script-src 'self' ${ts} https://static.cloudflareinsights.com; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; frame-src ${ts}; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`);
   r.headers.set("X-Content-Type-Options", "nosniff");
   r.headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
   r.headers.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
