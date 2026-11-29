@@ -404,21 +404,31 @@ async function stackPage(env) {
 
 async function logPage(env) {
   const rs = await runs(env);
-  let pubs = [];
-  try { pubs = (await env.DB.prepare("SELECT sha, run_id, received_at FROM publishes ORDER BY id DESC LIMIT 200").all()).results || []; } catch (_) {}
+  let pubs = [], sends = [];
+  try { pubs = (await env.DB.prepare("SELECT sha, run_id, received_at FROM publishes ORDER BY id DESC LIMIT 500").all()).results || []; } catch (_) {}
+  try { sends = (await env.DB.prepare("SELECT date, status, recipients, sent_at FROM sends ORDER BY date DESC LIMIT 60").all()).results || []; } catch (_) {}
   const shaByRun = Object.fromEntries(pubs.map((p) => [p.run_id, p.sha]));
+  const scheduled = rs.runs.filter((r) => r.label === "scheduled").length;
+  const first = rs.runs.filter((r) => r.label === "scheduled").slice(-1)[0];
+  const sendLabel = { sent: "sent", "partial-cap": "sent to part of the list (daily email cap)", "no-subscribers": "no subscribers yet", "not-configured": "not sent: email not set up", failed: "not sent: email provider error, retried next run", "failed-partly": "sent to some; provider error", "no-brief": "not sent: brief missing", sending: "sending" };
   const body = `<section class="wrap">
   <h1 class="display">Run log</h1>
   <p class="lede">Every run of the agent, newest first. Each one is a commit in the public <a href="https://github.com/${DATA_REPO}/commits/main">patchline-data</a> repo, with a record of what was collected, written and rejected, and why.</p>
-  <p class="honesty">Commit times come from the agent's machine. This is a public record, not a tamper-proof one.</p>
-  <table class="index log"><thead><tr><th scope="col">#</th><th scope="col">Run</th><th scope="col">New</th><th scope="col">Written</th><th scope="col">Rejected</th><th scope="col">Model</th><th scope="col">Commit</th></tr></thead><tbody>
+  <p class="honesty">${scheduled} scheduled run${scheduled === 1 ? "" : "s"}${first ? ` since ${esc(fmtDateTime(first.started))}` : ""}, and ${rs.runs.length - scheduled} started by hand (labelled below). Commit times come from the agent's machine. This is a public record, not a tamper-proof one.</p>
+  <table class="index log"><thead><tr><th scope="col">#</th><th scope="col">Run</th><th scope="col">New</th><th scope="col">Written</th><th scope="col">Rejected</th><th scope="col">Model</th><th scope="col">Site updated</th></tr></thead><tbody>
   ${rs.runs.slice(0, 120).map((r, i) => `<tr><td class="num mono"><a href="${runUrl(r)}">${String(rs.runs.length - i).padStart(3, "0")}</a></td>
-  <td data-label="Run"><a href="${runUrl(r)}">${esc(fmtDateTime(r.finished))}</a><span class="sub">${esc(r.label)}${r.brief ? " · built the brief" : ""}</span></td>
+  <td data-label="Run"><a href="${runUrl(r)}">${esc(fmtDateTime(r.finished))}</a><span class="sub">${r.label === "scheduled" ? "scheduled" : `started by hand (${esc(r.label)})`}${r.brief ? " · built the brief" : ""}</span></td>
   <td data-label="New" class="mono"><a href="${runUrl(r)}">${esc(String(r.new))}</a></td><td data-label="Written" class="mono"><a href="${runUrl(r)}">${esc(String(r.written))}</a></td><td data-label="Rejected" class="mono"><a href="${runUrl(r)}">${esc(String(r.rejected))}</a></td>
   <td data-label="Model">${esc(modelLabel(r.model))}</td>
-  <td data-label="Commit" class="mono">${shaByRun[r.run_id] ? `<a href="https://github.com/${DATA_REPO}/commit/${esc(shaByRun[r.run_id])}">${esc(shaByRun[r.run_id].slice(0, 7))}</a>` : "–"}</td></tr>`).join("")}
-  </tbody></table></section>`;
-  return html(200, renderPage({ title: "Run log | Patchline", description: "Every run of the Patchline agent, with what it collected, wrote and rejected.", path: "/log", body, env }));
+  <td data-label="Site updated" class="mono">${shaByRun[r.run_id] ? `<a href="https://github.com/${DATA_REPO}/commit/${esc(shaByRun[r.run_id])}">yes · ${esc(shaByRun[r.run_id].slice(0, 7))}</a>` : `<span class="sub">no signal received</span>`}</td></tr>`).join("")}
+  </tbody></table>
+  <h2 class="section-h">Brief emails</h2>
+  ${sends.length ? `<table class="index log"><thead><tr><th scope="col">Brief</th><th scope="col">Result</th><th scope="col">Recipients</th><th scope="col">At</th></tr></thead><tbody>
+  ${sends.map((x) => `<tr><td data-label="Brief" class="mono"><a href="/brief/${esc(x.date)}">${esc(x.date)}</a></td><td data-label="Result">${esc(sendLabel[x.status] || x.status)}</td><td data-label="Recipients" class="mono">${esc(String(x.recipients || 0))}</td><td data-label="At" class="mono">${esc(x.sent_at ? fmtDateTime(x.sent_at) : "")}</td></tr>`).join("")}
+  </tbody></table>` : `<p>No brief has been emailed yet. Briefs so far are on <a href="/today">the site</a> and in <a href="/rss.xml">RSS</a>.</p>`}
+  <p class="fine">"No signal received" means the run's commit is in the data repo but the site wasn't told about it, so the site kept showing the previous commit until a later run.</p>
+  </section>`;
+  return html(200, renderPage({ title: "Run log | Patchline", description: "Every run of the Patchline agent, with what it collected, wrote and rejected, and every brief email.", path: "/log", body, env }));
 }
 
 function runUrl(r) {
@@ -692,7 +702,7 @@ async function subscribe(request, env, url) {
   if (!(await rateOk(env, request, "subscribe", 5, 3600))) return back("slow");
   const existing = await env.DB.prepare("SELECT status, token FROM subscribers WHERE email = ?").bind(email).first();
   if (existing && existing.status === "active") return back("check"); // don't reveal membership
-  if (!(await emailBudget(env, 1))) return back("cap");
+  if (!(await emailBudget(env, 1, "confirm"))) return back("cap");
   const token = existing ? existing.token : randomToken();
   if (!existing) {
     await env.DB.prepare("INSERT INTO subscribers (email, status, token, ip_hash) VALUES (?, 'pending', ?, ?)").bind(email, token, await ipHash(request, env)).run();
@@ -704,6 +714,7 @@ async function subscribe(request, env, url) {
     to: email,
     subject: "Confirm your Patchline subscription",
     text: `Confirm you want the Patchline 6 a.m. brief:\n\n${link}\n\nIf you didn't ask for this, ignore this email and nothing happens.\n\n${footerText(token)}`,
+    kind: "confirm",
     html: emailShell(`<p>Confirm you want the Patchline 6 a.m. brief.</p><p><a href="${link}" style="color:#C2410C;font-weight:bold">Confirm my subscription</a></p><p style="color:#555">If you didn't ask for this, ignore this email and nothing happens.</p>`, token, env),
     token,
   }]);
@@ -758,16 +769,34 @@ function emailShell(inner, token, env) {
   </div></body></html>`;
 }
 
-async function emailBudget(env, n) {
+// One daily cap (Resend's free plan), split so signups can't use up the brief:
+//  - confirmation emails: at most CONFIRM_DAILY_CAP a day, and never into the room today's unsent brief needs
+//  - sponsor emails (review request, receipts): always allowed; a handful a week
+//  - the brief: everything else
+const CONFIRM_DAILY_CAP = 20;
+async function emailBudget(env, n, kind = "confirm") {
   const day = ptDate();
-  const r = await env.DB.prepare("SELECT count FROM email_days WHERE day = ?").bind(day).first();
-  return ((r && r.count) || 0) + n <= EMAIL_DAILY_CAP;
+  const used = ((await env.DB.prepare("SELECT count FROM email_days WHERE day = ?").bind(day).first()) || {}).count || 0;
+  if (kind === "sponsor") return used + n <= EMAIL_DAILY_CAP + 5; // Resend allows 100; the cap keeps 10 spare
+  const confirms = await kindCount(env, day, "confirm");
+  if (kind === "confirm" && confirms + n > CONFIRM_DAILY_CAP) return false;
+  let reserve = 0;
+  const sent = await env.DB.prepare("SELECT status FROM sends WHERE date = ?").bind(day).first().catch(() => null);
+  if (!sent || !["sent", "partial-cap"].includes(sent.status)) reserve = Math.min(EMAIL_DAILY_CAP, await subscriberCount(env));
+  return used + n + reserve <= EMAIL_DAILY_CAP;
+}
+
+async function kindCount(env, day, kind) {
+  try {
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS email_kinds (day TEXT NOT NULL, kind TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, kind))").run();
+    return ((await env.DB.prepare("SELECT count FROM email_kinds WHERE day = ? AND kind = ?").bind(day, kind).first()) || {}).count || 0;
+  } catch (_) { return 0; }
 }
 
 async function sendEmails(env, msgs) {
   if (!env.RESEND_API_KEY || !env.EMAIL_FROM) {
     console.log("email not configured; would send", msgs.length);
-    return { sent: 0, skipped: msgs.length };
+    return { sent: 0, failed: msgs.length, not_configured: true };
   }
   let sent = 0;
   for (let i = 0; i < msgs.length; i += 100) {
@@ -780,9 +809,14 @@ async function sendEmails(env, msgs) {
     sent += chunk.length;
   }
   if (sent) {
-    await env.DB.prepare("INSERT INTO email_days (day, count) VALUES (?, ?) ON CONFLICT(day) DO UPDATE SET count = count + excluded.count").bind(ptDate(), sent).run();
+    const day = ptDate(), kind = (msgs[0] && msgs[0].kind) || "other";
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO email_days (day, count) VALUES (?, ?) ON CONFLICT(day) DO UPDATE SET count = count + excluded.count").bind(day, sent),
+      env.DB.prepare("CREATE TABLE IF NOT EXISTS email_kinds (day TEXT NOT NULL, kind TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, kind))"),
+      env.DB.prepare("INSERT INTO email_kinds (day, kind, count) VALUES (?, ?, ?) ON CONFLICT(day, kind) DO UPDATE SET count = count + excluded.count").bind(day, kind, sent),
+    ]);
   }
-  return { sent };
+  return { sent, failed: msgs.length - sent };
 }
 
 // ---------------------------------------------------------------- signed publish hook
@@ -817,24 +851,35 @@ async function publishHook(request, env, ctx) {
 }
 
 async function sendBrief(env, date, sha) {
-  // one send per date, ever: the UNIQUE primary key on sends.date is the lock
-  try {
-    await env.DB.prepare("INSERT INTO sends (date, status) VALUES (?, 'sending')").bind(date).run();
-  } catch (_) {
-    return { status: "already-sent" };
+  // One send per date. The sends row is the lock: a send that failed (or never got going) is retried by the
+  // next publish signal that day; one that went out is never repeated.
+  const prev = await env.DB.prepare("SELECT status, sent_at FROM sends WHERE date = ?").bind(date).first();
+  // "failed-partly" is final too: retrying would send the brief twice to the people who got it
+  if (prev && ["sent", "partial-cap", "no-subscribers", "failed-partly"].includes(prev.status)) return { status: "already-sent" };
+  if (prev && prev.status === "sending" && prev.sent_at && Date.now() - Date.parse(prev.sent_at) < 15 * 60e3) return { status: "in-progress" };
+  if (prev) await env.DB.prepare("UPDATE sends SET status = 'sending', sent_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE date = ? AND status = ?").bind(date, prev.status).run();
+  else {
+    try { await env.DB.prepare("INSERT INTO sends (date, status, sent_at) VALUES (?, 'sending', strftime('%Y-%m-%dT%H:%M:%fZ','now'))").bind(date).run(); }
+    catch (_) { return { status: "in-progress" }; }
   }
   const brief = await dataFile(env, `briefs/${date}.json`, sha);
   if (!brief) { await env.DB.prepare("UPDATE sends SET status = 'no-brief' WHERE date = ?").bind(date).run(); return { status: "no-brief" }; }
   const [idx, checks, sp] = await Promise.all([dataFile(env, "index.json", sha), dataFile(env, "hardening.json", sha), sponsors(env)]);
   const subs = (await env.DB.prepare("SELECT email, token FROM subscribers WHERE status = 'active' ORDER BY id").all()).results || [];
-  const day = ptDate();
-  const used = ((await env.DB.prepare("SELECT count FROM email_days WHERE day = ?").bind(day).first()) || {}).count || 0;
+  if (!subs.length) {
+    await env.DB.prepare("UPDATE sends SET status = 'no-subscribers', recipients = 0 WHERE date = ?").bind(date).run();
+    return { status: "no-subscribers" };
+  }
+  const used = ((await env.DB.prepare("SELECT count FROM email_days WHERE day = ?").bind(ptDate()).first()) || {}).count || 0;
   const room = Math.max(0, EMAIL_DAILY_CAP - used);
-  const list = subs.slice(0, room);
+  // Over the cap, rotate who is left out by date, so it's never the same people every day.
+  const shift = subs.length > room ? (Math.floor(Date.parse(`${date}T00:00:00Z`) / 864e5) * room) % subs.length : 0;
+  const list = subs.slice(shift).concat(subs.slice(0, shift)).slice(0, room);
   const { subject, htmlBody, textBody } = renderBriefEmail(brief, idx, checks, activeSponsor(sp, date));
-  const r = await sendEmails(env, list.map((s) => ({ to: s.email, token: s.token, subject, html: emailShell(htmlBody, s.token, env), text: `${textBody}\n\n${footerText(s.token)}` })));
-  await env.DB.prepare("UPDATE sends SET status = ?, recipients = ?, sent_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE date = ?").bind(subs.length > room ? "partial-cap" : "sent", r.sent || 0, date).run();
-  return { status: "sent", recipients: r.sent || 0, over_cap: Math.max(0, subs.length - room) };
+  const r = await sendEmails(env, list.map((s) => ({ to: s.email, token: s.token, kind: "brief", subject, html: emailShell(htmlBody, s.token, env), text: `${textBody}\n\n${footerText(s.token)}` })));
+  const status = !r.sent ? (r.not_configured ? "not-configured" : "failed") : subs.length > list.length ? "partial-cap" : r.sent < list.length ? "failed-partly" : "sent";
+  await env.DB.prepare("UPDATE sends SET status = ?, recipients = ?, sent_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE date = ?").bind(status, r.sent || 0, date).run();
+  return { status, recipients: r.sent || 0, subscribers: subs.length, over_cap: Math.max(0, subs.length - list.length) };
 }
 
 function renderBriefEmail(brief, idx, checks, sponsor) {

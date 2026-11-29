@@ -124,9 +124,14 @@ def sort_key(f: dict):
     return (parse_ts(f.get("published")) or now_utc(), SEV_RANK.get(f["severity"], 0))
 
 
-def build_brief(advs: dict, date: str, hardening: list, social: str | None) -> tuple[dict, dict]:
+def build_brief(advs: dict, date: str, hardening: list, social: str | None, since: dt.datetime | None = None) -> tuple[dict, dict]:
+    """New = first seen by Patchline since the previous brief (24 hours if there is none) and published in the
+    last 30 days. Using first_seen, not the feed's publish date, means an advisory that reaches OSV late, or
+    arrives while a run failed, still makes the next brief instead of never appearing in one."""
     now = now_utc()
-    new = [f for f in advs.values() if (p := parse_ts(f.get("published"))) and now - p <= dt.timedelta(hours=24)]
+    since = since or now - dt.timedelta(hours=24)
+    new = [f for f in advs.values() if (s := parse_ts(f.get("first_seen"))) and s > since
+           and (p := parse_ts(f.get("published"))) and now - p <= dt.timedelta(days=30)]
     new.sort(key=lambda f: (f["kev"], SEV_RANK.get(f["severity"], 0)), reverse=True)
     recent = [f for f in advs.values() if (p := parse_ts(f.get("published"))) and now - p <= dt.timedelta(days=14)]
     recent.sort(key=lambda f: (f["kev"], SEV_RANK.get(f["severity"], 0), parse_ts(f["published"])), reverse=True)
@@ -136,6 +141,7 @@ def build_brief(advs: dict, date: str, hardening: list, social: str | None) -> t
     brief = {
         "date": date,
         "generated_at": now.isoformat(),
+        "new_since": since.isoformat(),
         "quiet": not new,
         "new": [f["id"] for f in new],
         "top": top["id"] if top else None,
@@ -268,17 +274,23 @@ def main() -> int:
 
     hardening = json.loads((HERE / "hardening.json").read_text())
     (args.data / "hardening.json").write_text(json.dumps(hardening, indent=2, ensure_ascii=False) + "\n")
-    morning = started.astimezone(PT).hour < 9 or args.force_brief
+    # Today's brief is built by the first run of the Pacific day that gets this far (normally 05:50), so one
+    # failed run no longer means no brief. It is emailed only before 14:00 Pacific; a later build is published
+    # on the site and in RSS without an email. Every run before 14:00 asks the Worker to send today's brief:
+    # the Worker sends it once, and retries a send that failed.
+    local_hour = started.astimezone(PT).hour
     brief_p = args.data / "briefs" / f"{date}.json"
-    send_brief = False
-    if morning and not brief_p.exists():
-        brief, soc = build_brief(advs, date, hardening, social)
+    send_brief = brief_p.exists() and local_hour < 14
+    if not brief_p.exists() and (local_hour >= 5 or args.force_brief):
+        prev_dates = sorted(p.stem for p in (args.data / "briefs").glob("*.json") if re.fullmatch(r"\d{4}-\d{2}-\d{2}", p.stem) and p.stem < date) if (args.data / "briefs").exists() else []
+        since = parse_ts(json.loads((args.data / "briefs" / f"{prev_dates[-1]}.json").read_text()).get("generated_at")) if prev_dates else None
+        brief, soc = build_brief(advs, date, hardening, social, since)
         brief_p.parent.mkdir(exist_ok=True)
         brief_p.write_text(json.dumps(brief, indent=2) + "\n")
         (args.data / "social").mkdir(exist_ok=True)
         (args.data / "social" / f"{date}.json").write_text(json.dumps(soc, indent=2, ensure_ascii=False) + "\n")
-        rec["brief"] = {"date": date, "quiet": brief["quiet"], "new": len(brief["new"])}
-        send_brief = True
+        rec["brief"] = {"date": date, "quiet": brief["quiet"], "new": len(brief["new"]), "email": "requested" if local_hour < 14 else "skipped: built after 14:00 PT"}
+        send_brief = local_hour < 14
     briefs = sorted(p.stem for p in (args.data / "briefs").glob("*.json") if re.fullmatch(r"\d{4}-\d{2}-\d{2}", p.stem)) if (args.data / "briefs").exists() else []
     (args.data / "briefs" / "index.json").parent.mkdir(exist_ok=True)
     (args.data / "briefs" / "index.json").write_text(json.dumps({"dates": briefs[::-1][:400]}) + "\n")
@@ -298,7 +310,7 @@ def main() -> int:
     git(args.data, "add", "-A")
     if git(args.data, "status", "--porcelain"):
         msg = (f"run {rec['run_id']}: {rec['collect'].get('new', 0)} new, {len(rec['written'])} written" + (f" by {rec['writer']}" if rec.get("writer") else "") + ", "
-               f"{len(rec['rejected'])} rejected" + (", brief " + date if send_brief else ""))
+               f"{len(rec['rejected'])} rejected" + (", brief " + date if "brief" in rec else ""))
         git(args.data, "commit", "-q", "-m", msg)
     sha = git(args.data, "rev-parse", "HEAD")
     result = {"run_id": rec["run_id"], "sha": sha, "written": len(rec["written"]), "rejected": len(rec["rejected"])}
