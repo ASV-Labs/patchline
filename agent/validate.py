@@ -104,14 +104,31 @@ def validate_social(value, top: dict | None) -> str:
 
 
 def extract_json(text: str):
-    """Pull the first JSON object out of a model reply (it may wrap it in a code fence)."""
+    """Pull the model's JSON reply out of a Hermes cron output file.
+
+    Hermes saves the prompt (our instructions, the example shape and the advisory data)
+    above the reply, so the file holds several JSON-looking objects. Only text after the
+    last "Response" heading is considered, and the LAST object there with an "items" list
+    is the reply. Advisory data is ASCII-escaped inside JSON strings, so it can't form a
+    stray top-level object.
+    """
     if not isinstance(text, str):
         raise Reject("output is not text")
-    start = text.find("{")
-    end = text.rfind("}")
-    if start < 0 or end <= start:
-        raise Reject("no JSON object in output")
-    try:
-        return json.loads(text[start : end + 1])
-    except json.JSONDecodeError as e:
-        raise Reject(f"invalid JSON: {e.msg}") from e
+    heads = list(re.finditer(r"(?im)^#{1,6}\s*response\b.*$", text))
+    if heads:
+        text = text[heads[-1].end():]
+    dec = json.JSONDecoder()
+    found = None
+    i = text.find("{")
+    while i != -1:
+        try:
+            obj, end = dec.raw_decode(text, i)
+        except json.JSONDecodeError:
+            i = text.find("{", i + 1)
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("items"), list):
+            found = obj
+        i = text.find("{", end)
+    if found is None:
+        raise Reject("no JSON object with an items list in the reply")
+    return found
