@@ -232,6 +232,7 @@ function heroSection(pk, lastRun, idx) {
       <p class="ch-label"><i></i><span data-n="01 / ">Exposure</span></p>
       <h1>You shipped with AI. You inherited hundreds of packages.</h1>
       <p class="hero-body">Next.js, Supabase, Stripe, the AI SDKs, MCP. When one of them gets a security hole, nobody tells you. Patchline does.</p>
+      <p class="hero-body">Free: check your lockfile against every known advisory in seconds, and get a short 6 a.m. email when a new one hits your stack.</p>
       <p class="hero-cue" aria-hidden="true">Scroll ↓</p>
     </div></div></div>
     <div class="hero-chapter ch-2" data-ch="2">${kf(2, "The same developer, hood down, upright in flat gray pre-dawn light, reading the screen", false)}<div class="wrap"><div class="hero-copy">
@@ -358,6 +359,7 @@ async function advisoryPage(env, id) {
   <h2 class="section-h">Facts from the feed</h2>
   <table class="facts"><thead><tr><th scope="col">Package</th><th scope="col">Registry</th><th scope="col">Introduced</th><th scope="col">Fixed</th></tr></thead><tbody>${rows}</tbody></table>
   ${f.cvss ? `<p class="fine mono">CVSS ${esc(f.cvss)}</p>` : ""}${sevNote}
+  <p class="fine">Published ${esc(fmtDate(f.published))}${f.first_seen ? `, first seen by Patchline ${esc(fmtDate(f.first_seen))}` : ""}${f.modified ? `, last changed upstream ${esc(fmtDate(f.modified))}` : ""}. Sources: <a href="${esc((f.source && f.source.url) || "https://osv.dev")}" rel="noopener">${esc((f.source && f.source.name) || "OSV.dev")}</a>; CISA's known-exploited list, rechecked on every run.</p>
   <h2 class="section-h">Source summary</h2>
   <blockquote class="source"><p>${esc(f.feed_summary || "")}</p>${f.feed_details ? `<details><summary>Full source text</summary><div class="source-text">${esc(f.feed_details).replace(/\n/g, "<br>")}</div></details>` : ""}</blockquote>
   <p class="fine">Source: <a href="${esc(f.source.url)}" rel="noopener">${esc(f.source.name)}</a>, licensed CC-BY 4.0. ${writer}</p>
@@ -709,33 +711,53 @@ async function subscribe(request, env, url) {
   const existing = await env.DB.prepare("SELECT status, token FROM subscribers WHERE email = ?").bind(email).first();
   if (existing && existing.status === "active") return back("check"); // don't reveal membership
   if (!(await emailBudget(env, 1, "confirm"))) return back("cap");
+  // Two different secrets: the unsubscribe token (kept for the life of the subscription) and a confirm code
+  // that only this email carries, works once and expires after 7 days. The confirm email has no unsubscribe link.
+  await ensureSubscriberSchema(env);
   const token = existing ? existing.token : randomToken();
+  const code = randomToken();
+  const expires = new Date(Date.now() + 7 * 864e5).toISOString();
   if (!existing) {
-    await env.DB.prepare("INSERT INTO subscribers (email, status, token, ip_hash) VALUES (?, 'pending', ?, ?)").bind(email, token, await ipHash(request, env)).run();
+    await env.DB.prepare("INSERT INTO subscribers (email, status, token, ip_hash, confirm_code, confirm_expires) VALUES (?, 'pending', ?, ?, ?, ?)").bind(email, token, await ipHash(request, env), code, expires).run();
   } else {
-    await env.DB.prepare("UPDATE subscribers SET status = 'pending', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE email = ?").bind(email).run();
+    await env.DB.prepare("UPDATE subscribers SET status = 'pending', confirm_code = ?, confirm_expires = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE email = ?").bind(code, expires, email).run();
   }
-  const link = `${SITE}/confirm?t=${token}`;
+  const link = `${SITE}/confirm?c=${code}`;
   await sendEmails(env, [{
     to: email,
     subject: "Confirm your Patchline subscription",
-    text: `Confirm you want the Patchline 6 a.m. brief:\n\n${link}\n\nIf you didn't ask for this, ignore this email and nothing happens.\n\n${footerText(token)}`,
+    text: `Confirm you want the Patchline 6 a.m. brief:\n\n${link}\n\nThe link works once, for 7 days. If you didn't ask for this, ignore this email and nothing happens.`,
     kind: "confirm",
-    html: emailShell(`<p>Confirm you want the Patchline 6 a.m. brief.</p><p><a href="${link}" style="color:#C2410C;font-weight:bold">Confirm my subscription</a></p><p style="color:#555">If you didn't ask for this, ignore this email and nothing happens.</p>`, token, env),
-    token,
+    html: emailShell(`<p>Confirm you want the Patchline 6 a.m. brief.</p><p><a href="${link}" style="color:#C2410C;font-weight:bold">Confirm my subscription</a></p><p style="color:#555">The link works once, for 7 days. If you didn't ask for this, ignore this email and nothing happens.</p>`, null, env),
+    token: null,
   }]);
   return back("check");
 }
 
+let subscriberSchemaReady = false;
+async function ensureSubscriberSchema(env) {
+  if (subscriberSchemaReady) return;
+  for (const sql of ["ALTER TABLE subscribers ADD COLUMN confirm_code TEXT", "ALTER TABLE subscribers ADD COLUMN confirm_expires TEXT",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_sub_confirm ON subscribers(confirm_code)"]) {
+    try { await env.DB.prepare(sql).run(); } catch (e) { if (!/duplicate column/i.test(String(e))) console.error("subscriber schema", String(e).slice(0, 200)); }
+  }
+  subscriberSchemaReady = true;
+}
+
 async function confirm(request, env, url) {
-  const t = url.searchParams.get("t") || "";
-  if (!/^[a-f0-9]{48}$/.test(t)) return notFound();
+  const c = url.searchParams.get("c") || "";
+  if (!/^[a-f0-9]{48}$/.test(c)) return notFound();
+  await ensureSubscriberSchema(env);
+  const page = (h) => noStore(html(200, renderPage({ title: "Confirm | Patchline", path: "/confirm", noindex: true, env, body: `<section class="wrap narrow">${h}</section>` })));
+  const row = await env.DB.prepare("SELECT status, confirm_expires FROM subscribers WHERE confirm_code = ?").bind(c).first();
+  const expired = !row || row.status !== "pending" || !row.confirm_expires || Date.parse(row.confirm_expires) < Date.now();
+  if (expired) return page(`<h1 class="display">That link has expired.</h1><p>Confirm links work once, for 7 days. <a href="/#subscribe">Sign up again</a> and we'll send a new one.</p>`);
   // GET shows a button (mail scanners prefetch links); POST confirms.
   if (request.method === "POST") {
-    const r = await env.DB.prepare("UPDATE subscribers SET status = 'active', confirmed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE token = ? AND status = 'pending'").bind(t).run();
+    await env.DB.prepare("UPDATE subscribers SET status = 'active', confirm_code = NULL, confirm_expires = NULL, confirmed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE confirm_code = ? AND status = 'pending' AND confirm_expires > ?").bind(c, new Date().toISOString()).run();
     return Response.redirect(`${url.origin}/?s=confirmed#subscribe`, 303);
   }
-  return noStore(html(200, renderPage({ title: "Confirm | Patchline", path: "/confirm", noindex: true, env, body: `<section class="wrap narrow"><h1 class="display">One click to confirm.</h1><form method="post" action="/confirm?t=${t}"><button class="primary" type="submit">Confirm my subscription</button></form></section>` })));
+  return page(`<h1 class="display">One click to confirm.</h1><form method="post" action="/confirm?c=${c}"><button class="primary" type="submit">Confirm my subscription</button></form>`);
 }
 
 async function unsubscribe(request, env, url) {
@@ -1087,17 +1109,22 @@ function noStore(res) {
 }
 
 // ---------------------------------------------------------------- utilities
+// Per-IP limit. The insert and the count run in one D1 batch (a single transaction), so parallel requests can't
+// all pass a check made before any of them was recorded. If our own database errors, signups fail closed
+// (they send email) and Stack Watch fails open (it only reads public data).
 async function rateOk(env, request, kind, max, windowSec) {
   try {
     const h = await ipHash(request, env);
     const since = new Date(Date.now() - windowSec * 1000).toISOString();
-    const r = await env.DB.prepare("SELECT COUNT(*) AS n FROM attempts WHERE ip_hash = ? AND kind = ? AND created_at > ?").bind(h, kind, since).first();
-    if (r && r.n >= max) return false;
-    await env.DB.prepare("INSERT INTO attempts (ip_hash, kind) VALUES (?, ?)").bind(h, kind).run();
-    return true;
+    const [, r] = await env.DB.batch([
+      env.DB.prepare("INSERT INTO attempts (ip_hash, kind) VALUES (?, ?)").bind(h, kind),
+      env.DB.prepare("SELECT COUNT(*) AS n FROM attempts WHERE ip_hash = ? AND kind = ? AND created_at > ?").bind(h, kind, since),
+    ]);
+    const n = r && r.results && r.results[0] ? r.results[0].n : 0;
+    return n <= max;
   } catch (e) {
     console.error("rate limiter", String(e).slice(0, 200));
-    return true; // fail open on our own DB errors, never on bad input
+    return kind !== "subscribe";
   }
 }
 

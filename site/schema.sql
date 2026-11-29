@@ -8,7 +8,9 @@ CREATE TABLE IF NOT EXISTS subscribers (
   ip_hash TEXT,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   updated_at TEXT,
-  confirmed_at TEXT
+  confirmed_at TEXT,
+  confirm_code TEXT,     -- added Nov 29, 2026 (the Worker adds these columns itself if missing)
+  confirm_expires TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_sub_status ON subscribers(status);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
