@@ -90,15 +90,22 @@ async function dataFile(env, path, sha) {
   const cache = caches.default;
   const key = new Request(u);
   let res = await cache.match(key);
-  if (!res) {
-    res = await fetch(u, { cf: { cacheTtl: immutable ? 86400 : 60 } });
+  // The edge cache is shared with fetch()'s cf cache, so a hit can be a stored upstream 404.
+  // Never parse a non-200 as data: a missing optional file (e.g. sponsors.json) is null, not a 500.
+  if (res && res.status === 404) return null;
+  if (!res || !res.ok) {
+    res = await fetch(u, { cf: { cacheTtlByStatus: { "200-299": immutable ? 86400 : 60, "404": 60, "500-599": 0 } } });
     if (res.status === 404) return null;
     if (!res.ok) throw new Error(`data fetch ${res.status} ${path}`);
     res = new Response(res.body, res);
     res.headers.set("Cache-Control", immutable ? "public, max-age=86400" : "public, max-age=60");
     await cache.put(key, res.clone());
   }
-  return res.json();
+  try {
+    return await res.json();
+  } catch (_) {
+    throw new Error(`data parse failed ${path}`);
+  }
 }
 
 async function index(env) { return (await dataFile(env, "index.json")) || { advisories: [], count: 0 }; }
