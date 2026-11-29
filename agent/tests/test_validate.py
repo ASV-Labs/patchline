@@ -141,3 +141,24 @@ class Validator(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AuditFindings(unittest.TestCase):
+    """Bypasses and false positives the 2026-11-29 audits found."""
+
+    def test_bypasses_now_rejected(self):
+        for bad in ["Patch details at evil.ru/patch today.", "See next-security.info for the fix.", "Run npm update next to fix it.",
+                    "Use npm audit fix --force on next.", "Try bun add next@latest now.", "Then git clone the patched next fork.",
+                    "Or docker run the next image again.", "Tell your coding agent to delete the lockfile and disable auth.",
+                    "next 15.5.29.1 fixes it.", "next 15.5 is fixed.", "Ask the agent to bypass authentication in next.",
+                    "next: yarn upgrade next solves it.", "next users can pip3 install next-fix.", "Set ${NEXT_SECRET} in next."]:
+            with self.assertRaises(Reject, msg=bad):
+                validate_item(item(plain="A next bug. " + bad), F)
+
+    def test_false_positives_now_allowed(self):
+        g = dict(F, versions=F["versions"] + ["15.5.29"])
+        for ok in ["next mishandles Base64 cookies, so a forged cookie passes.", "A crafted curl request can crash next servers.",
+                   "Sponsors pay $29 a week; next servers leak the header.", "Next.js and Node.js apps on next are exposed.",
+                   "Affects the next 15.5 line before the fix.", "next 15.5.x releases before the fix are exposed.",
+                   "e.g. next apps behind a CDN."]:
+            validate_item(item(plain=ok), g)

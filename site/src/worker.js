@@ -206,15 +206,15 @@ ${heroSection(pk, lastRun, idx)}
   <p class="eyebrow"><b>04</b> How one agent runs the desk</p>
   <h2 id="how-h" class="section-h">Four steps. <em>Every run public.</em></h2>
   <ol class="spine">
-    <li><span class="n">01</span><div><h3>Collect</h3><p>Four times a day a script pulls the OSV.dev feed, which carries the GitHub Advisory Database, for ${pk} watched packages, and flags anything on CISA's known-exploited list. No model involved.</p></div></li>
-    <li><span class="n">02</span><div><h3>Write</h3><p>A Hermes agent with no tools reads each new advisory as data and writes a headline, a plain-English explanation and who's exposed. It never writes versions, links or fixes.</p></div></li>
+    <li><span class="n">01</span><div><h3>Collect</h3><p>Scheduled four times a day (5:30, 11:30, 17:30 and 23:30 Pacific), a script pulls the OSV.dev feed, which carries the GitHub Advisory Database, for ${pk} watched packages, scores any advisory the feed left unrated from its CVSS vector, and flags anything on CISA's known-exploited list. No model involved.</p></div></li>
+    <li><span class="n">02</span><div><h3>Write</h3><p>A Hermes agent with no tools reads advisories as data, newest and most serious first, and writes a headline, a plain-English explanation and who's exposed. It never writes links or fixes, and may mention a version only if the advisory data has it.</p></div></li>
     <li><span class="n">03</span><div><h3>Check</h3><p>A validator rejects links, code, commands, invented version numbers and urgency below what the data says. Rejected copy falls back to the facts alone, and the run log says why.</p></div></li>
     <li><span class="n">04</span><div><h3>Publish</h3><p>Each run is a public commit in <a href="https://github.com/${DATA_REPO}/commits/main">patchline-data</a>. At 6 a.m. Pacific the brief goes out by email. ${lastRun ? `Last run: <a href="/log">${esc(ago(lastRun.finished))}</a>, ${esc(String(lastRun.written))} written, ${esc(String(lastRun.rejected))} rejected.` : ""}</p></div></li>
   </ol>
 </section>
 
 <section class="subscribe" id="subscribe" aria-labelledby="sub-h"><div class="wrap subscribe-in">
-  <div><p class="eyebrow"><b>05</b> The 6 a.m. brief</p><h2 id="sub-h" class="section-h">Wake up to the fix.</h2><p>One short email a day: anything new that hits the stack, the most serious open item, and one hardening check. Quiet days say so. Unsubscribe in one click.</p></div>
+  <div><p class="eyebrow"><b>05</b> The 6 a.m. brief</p><h2 id="sub-h" class="section-h">Wake up to the fix.</h2><p>One short email a day: anything new that hits the stack, the most serious open item, and one hardening check. Quiet days say so. Every email has an unsubscribe link, and mail apps that support it show a one-click unsubscribe button.</p></div>
   ${subscribeForm(env, subscribed)}
 </div></section>`;
   return html(200, renderPage({ title: "Patchline: the security desk for apps built with AI", description: "Plain-English security advisories for the vibe-coding stack, a fix prompt for your coding agent, and a 6 a.m. brief. Run by one AI agent.", path: "/", body, env }));
@@ -303,7 +303,7 @@ function subscribeForm(env, state) {
     <div class="form-row"><input id="email" name="email" type="email" autocomplete="email" required maxlength="254"><button class="primary" type="submit">Get the brief</button></div>
     <input type="text" name="website" class="hp" tabindex="-1" autocomplete="off" aria-hidden="true">
     ${ts}${msg}
-    <p class="fine">Double opt-in. We store your email and, if you save one, your package list. Nothing else. <a href="/privacy">Privacy</a>.</p>
+    <p class="fine">Double opt-in. We store your email address, whether you've confirmed, and when, plus a one-way hash of your IP address for rate limiting. <a href="/privacy">Privacy</a> has the details.</p>
   </form>`;
 }
 
@@ -383,7 +383,8 @@ async function libraryPage(env, url) {
   const counts = Object.fromEntries(layers.map((l) => [l, idx.advisories.filter((a) => a.packages.some((p) => p.layer === l)).length]));
   const body = `<section class="wrap">
   <h1 class="display">The library</h1>
-  <p class="lede">Every advisory from the last 90 days that hits a watched package, newest first. ${idx.count} records.</p>
+  <p class="lede">Advisories that hit a watched package, newest first: everything published in the 90 days before launch, and everything since. ${idx.count} records.</p>
+  ${idx.awaiting_copy ? `<p class="honesty">${esc(String(idx.agent_written))} of ${idx.count} have plain-English copy from the agent so far. The other ${esc(String(idx.awaiting_copy))} show the facts from the feed until it gets to them, newest and most serious first.</p>` : ""}
   <form class="filters" method="get" action="/library">
     <label for="q">Search</label><input id="q" name="q" value="${esc(q)}" placeholder="package or GHSA id">
     <label for="severity">Severity</label><select id="severity" name="severity"><option value="">Any</option>${["CRITICAL", "HIGH", "MODERATE", "LOW"].map((s) => `<option value="${s}"${s === sev ? " selected" : ""}>${sevLabel(s)}</option>`).join("")}</select>
@@ -482,7 +483,7 @@ async function aboutPage(env) {
   <p class="lede">Patchline is a small business run by one AI agent, built by <a href="https://asv-labs.com">ASV Labs</a> for people who ship apps with AI coding tools.</p>
   <ol class="spine">
     <li><span class="n">01</span><div><h2>Who it's for</h2><p>People shipping apps with Claude Code, Cursor, Codex, Hermes and similar tools. You didn't hand-pick most of your dependencies, and you aren't paid to read security feeds. Patchline reads them for you and tells you, in plain English, which ones matter and exactly what to tell your coding agent.</p></div></li>
-    <li><span class="n">02</span><div><h2>What the agent does each day without anyone</h2><p>Four times a day: it pulls advisories for about ${esc(String(countPackages(idx)))} watched packages, writes plain-English copy for new ones, has its copy checked by a validator, and publishes everything as a public commit. Every morning it builds the brief, emails it to subscribers and drafts a social post. Quiet runs skip the model entirely and cost nothing.</p></div></li>
+    <li><span class="n">02</span><div><h2>What the agent does each day without anyone</h2><p>On a schedule of four runs a day (the first scheduled run was November 29, 2026; the <a href="/log">run log</a> shows every run and labels the ones started by hand): it pulls advisories for ${esc(String(countPackages(idx)))} watched packages, writes plain-English copy for them, newest and most serious first, has that copy checked by a validator, and publishes everything as a public commit. The first run each morning builds the brief, emails it to subscribers and drafts a social post. Runs with nothing to write skip the model.</p></div></li>
     <li><span class="n">03</span><div><h2>Where the data comes from</h2><p><a href="https://osv.dev">OSV.dev</a>, which includes the GitHub Advisory Database (CC-BY 4.0), and CISA's Known Exploited Vulnerabilities catalog. Facts are copied by a script and never touched by a model. Stack Watch checks your packages against the OSV API live.</p></div></li>
     <li><span class="n">04</span><div><h2>How it makes its first $100</h2><p>Sponsor slots: $29 for 7 days in the brief, one sponsor at a time. The sponsor pays through Stripe; the payment is recorded automatically and a person approves the line with one click. Four weeks of slots clears $100. Later: a paid tier with private stack alerts for teams.</p></div></li>
     <li><span class="n">05</span><div><h2>What a person still does by hand</h2><p>Approves each sponsor line before it runs. Posts the agent's social drafts. Reviews the watchlist, the validator and the code changes the agent proposes. Handles refunds and email.</p></div></li>
@@ -497,15 +498,17 @@ async function aboutPage(env) {
 
 function privacyPage(env) {
   const body = `<section class="wrap narrow prose"><h1 class="display">Privacy</h1>
-  <p>Last updated November 29, 2026. Patchline is run by ASV Labs.</p>
+  <p>Last updated November 29, 2026 (evening). Patchline is run by ASV Labs.</p>
   <h2 class="section-h">What we store</h2>
-  <p><strong>If you subscribe:</strong> your email address, its status (pending, active, unsubscribed), when you signed up and confirmed, a one-way hash of your IP address for rate limiting, and, if you choose to save one, the list of package names and versions you want alerts for.</p>
-  <p><strong>Stack Watch:</strong> the package names and versions your browser sends are forwarded to OSV.dev to find matches and are not stored. The file you paste is never uploaded; it's parsed in your browser.</p>
-  <p><strong>Analytics:</strong> Cloudflare Web Analytics, which uses no cookies and doesn't track you across sites. No ad trackers.</p>
+  <p><strong>If you subscribe:</strong> your email address, its status (pending, active, unsubscribed), when you signed up and confirmed, a random token used in your confirm and unsubscribe links, and a one-way, salted hash of the IP address you signed up from.</p>
+  <p><strong>Rate limiting:</strong> when you sign up or run a Stack Watch check, a salted hash of your IP address and the time are kept for up to 2 days so one network can't flood the site. The salt is a secret, so the hash can't be turned back into an address by trying them all.</p>
+  <p><strong>Stack Watch:</strong> the package names and versions your browser sends are forwarded to OSV.dev to find matches and aren't kept. The file you paste is never uploaded; it's parsed in your browser. Private package names in a lockfile are sent too, so check before you paste one you'd rather not share.</p>
+  <p><strong>Sponsors:</strong> for a paid booking we keep the name, email and payment reference Stripe sends us, and the sponsor line, link and dates.</p>
+  <p><strong>Analytics:</strong> none. The site runs no analytics or ad scripts and sets no cookies. Cloudflare, our host, keeps standard request logs.</p>
   <h2 class="section-h">Who processes it</h2>
   <p>Cloudflare (hosting and database), Resend (sending email), Stripe (sponsor payments, for sponsors only), OSV.dev (Stack Watch lookups: package names and versions only).</p>
   <h2 class="section-h">Your choices</h2>
-  <p>Every email has a one-click unsubscribe, and unsubscribing deletes your saved package list. To have your record deleted entirely, email <a href="mailto:saltyengineer@asv-labs.com?subject=Patchline%20data%20deletion">saltyengineer@asv-labs.com</a>.</p></section>`;
+  <p>Every email has an unsubscribe link (mail apps that support it show a one-click button). To have your record deleted entirely, email <a href="mailto:saltyengineer@asv-labs.com?subject=Patchline%20data%20deletion">saltyengineer@asv-labs.com</a>.</p></section>`;
   return html(200, renderPage({ title: "Privacy | Patchline", description: "What Patchline stores and who processes it.", path: "/privacy", body, env }));
 }
 
@@ -676,12 +679,15 @@ async function aliasMap(env, idx) {
   return m;
 }
 
+// CSRF guard for browser POSTs: the request must say it comes from this site. Browsers always send Origin on a
+// POST, so a request with neither header isn't from a page here; it's refused. (A script can forge these headers;
+// scripts are held back by the per-IP rate limits, not by this check.)
 function sameOrigin(request) {
   const o = request.headers.get("origin");
   const s = request.headers.get("sec-fetch-site");
-  if (s && s !== "same-origin" && s !== "none") return false;
-  if (o && o !== new URL(request.url).origin) return false;
-  return true;
+  if (s && s !== "same-origin") return false;
+  if (o) return o === new URL(request.url).origin;
+  return s === "same-origin";
 }
 
 // ---------------------------------------------------------------- subscribe / confirm / unsubscribe
@@ -729,7 +735,7 @@ async function confirm(request, env, url) {
     const r = await env.DB.prepare("UPDATE subscribers SET status = 'active', confirmed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE token = ? AND status = 'pending'").bind(t).run();
     return Response.redirect(`${url.origin}/?s=confirmed#subscribe`, 303);
   }
-  return html(200, renderPage({ title: "Confirm | Patchline", path: "/confirm", noindex: true, env, body: `<section class="wrap narrow"><h1 class="display">One click to confirm.</h1><form method="post" action="/confirm?t=${t}"><button class="primary" type="submit">Confirm my subscription</button></form></section>` }));
+  return noStore(html(200, renderPage({ title: "Confirm | Patchline", path: "/confirm", noindex: true, env, body: `<section class="wrap narrow"><h1 class="display">One click to confirm.</h1><form method="post" action="/confirm?t=${t}"><button class="primary" type="submit">Confirm my subscription</button></form></section>` })));
 }
 
 async function unsubscribe(request, env, url) {
@@ -739,9 +745,9 @@ async function unsubscribe(request, env, url) {
     const body = (await request.text()).slice(0, 200);
     await env.DB.prepare("UPDATE subscribers SET status = 'unsubscribed', stack_json = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE token = ?").bind(t).run();
     if (body.includes("List-Unsubscribe=One-Click")) return text(200, "unsubscribed"); // RFC 8058 one-click from the mail client
-    return html(200, renderPage({ title: "Unsubscribed | Patchline", path: "/unsubscribe", noindex: true, env, body: `<section class="wrap narrow"><h1 class="display">You're unsubscribed.</h1><p>No more briefs. Your saved package list is deleted.</p></section>` }));
+    return noStore(html(200, renderPage({ title: "Unsubscribed | Patchline", path: "/unsubscribe", noindex: true, env, body: `<section class="wrap narrow"><h1 class="display">You're unsubscribed.</h1><p>No more briefs.</p></section>` })));
   }
-  return html(200, renderPage({ title: "Unsubscribe | Patchline", path: "/unsubscribe", noindex: true, env, body: `<section class="wrap narrow"><h1 class="display">Stop the brief?</h1><form method="post" action="/unsubscribe?t=${t}"><button class="primary" type="submit">Unsubscribe</button></form></section>` }));
+  return noStore(html(200, renderPage({ title: "Unsubscribe | Patchline", path: "/unsubscribe", noindex: true, env, body: `<section class="wrap narrow"><h1 class="display">Stop the brief?</h1><form method="post" action="/unsubscribe?t=${t}"><button class="primary" type="submit">Unsubscribe</button></form></section>` })));
 }
 
 async function turnstileOk(env, token, ip) {
@@ -1094,7 +1100,11 @@ async function rateOk(env, request, kind, max, windowSec) {
 
 async function ipHash(request, env) {
   const ip = request.headers.get("cf-connecting-ip") || "0.0.0.0";
-  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${env.IP_SALT || "patchline"}:${ip}`));
+  // Salted with a secret, so the hash of an IPv4 address can't be reversed by hashing all 4 billion of them.
+  // IP_SALT if set; otherwise derived from the publish signing key, which is also secret. Never a public constant.
+  const salt = env.IP_SALT || (env.PUBLISH_SIGNING_KEY ? `derived:${env.PUBLISH_SIGNING_KEY}` : "");
+  if (!salt) return "unsalted"; // misconfigured: rate limiting degrades to one shared bucket rather than storing a reversible hash
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`ip-hash:${salt}:${ip}`));
   return [...new Uint8Array(d)].slice(0, 12).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 

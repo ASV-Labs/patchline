@@ -83,7 +83,9 @@ def apply_model_output(data: Path, work: Path, out_file: Path | None, advs: dict
         try:
             copy, notes = validate_item(it, f)
         except Reject as e:
-            rec["rejected"].append({"id": iid, "reason": str(e)})
+            # keep what was rejected (as data, cut short) so the reason can be checked; it is never published as copy
+            sample = {k: str(it.get(k, ""))[:240] for k in ("headline", "plain", "who") if isinstance(it, dict)}
+            rec["rejected"].append({"id": iid, "reason": str(e), "text": sample})
             continue
         copy["written_at"] = now_utc().isoformat()
         copy["writer"] = writer
@@ -94,6 +96,16 @@ def apply_model_output(data: Path, work: Path, out_file: Path | None, advs: dict
             rec["notes"].append({"id": iid, "notes": notes})
     for iid in sorted(asked - seen):
         rec["rejected"].append({"id": iid, "reason": "no copy returned"})
+    # count attempts per advisory, so one the validator keeps rejecting stops taking a batch slot every run
+    att_p = data / "state" / "write_attempts.json"
+    attempts = json.loads(att_p.read_text()) if att_p.exists() else {}
+    for r in rec["rejected"]:
+        if r["id"] in asked:
+            attempts[r["id"]] = attempts.get(r["id"], 0) + 1
+    for iid in rec["written"]:
+        attempts.pop(iid, None)
+    att_p.parent.mkdir(exist_ok=True)
+    att_p.write_text(json.dumps(attempts, indent=1, sort_keys=True) + "\n")
     if pending.get("social") and isinstance(obj, dict) and "social" in obj:
         try:
             social = validate_social(obj["social"], None)
@@ -269,7 +281,9 @@ def main() -> int:
         if f.get("moved_to") and f["moved_to"] in advs:
             aliases.setdefault(f["id"], f["moved_to"])  # old links keep working
     (args.data / "aliases.json").write_text(json.dumps(aliases, sort_keys=True, separators=(",", ":")) + "\n")
-    (args.data / "index.json").write_text(json.dumps({"generated_at": now_utc().isoformat(), "count": len(rows), "watched": watched, "advisories": rows},
+    written = sum(1 for r in rows if r["agent_written"])
+    (args.data / "index.json").write_text(json.dumps({"generated_at": now_utc().isoformat(), "count": len(rows), "watched": watched,
+                                                      "agent_written": written, "awaiting_copy": len(rows) - written, "advisories": rows},
                                                      ensure_ascii=False, separators=(",", ":")) + "\n")
 
     hardening = json.loads((HERE / "hardening.json").read_text())

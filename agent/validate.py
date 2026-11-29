@@ -16,20 +16,32 @@ LIMITS = {"headline": 90, "plain": 600, "who": 240}
 SOCIAL_LIMIT = 230  # the site link is appended by the script
 
 _URL = re.compile(r"(https?:|ftp:|//|www\.|\]\(|\bmailto:)", re.I)
-_DOMAIN = re.compile(r"\b[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|dev|ai|sh|app|co|xyz|me|ly|gg|so|to|link|site|page|run|cloud)\b", re.I)
+# Anything shaped like a domain: name.tld where the tld is any two-letter country code or a common generic one.
+# Package names from the advisory, and tech names ending in .js (Next.js, Node.js), are allowed.
+_DOMAIN = re.compile(
+    r"\b[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*\.(?:[a-z]{2}|com|net|org|info|biz|xyz|top|online|site|store|shop|app|dev|cloud|link|click|page|run|"
+    r"pro|club|live|tech|zip|mov|icu|vip|win|bid|loan|work|today|world|space|website|fun|lol|wtf|bond|cyou|sbs|cfd|ninja|support|help|"
+    r"email|download|software|systems|network|security|services|io|ai|sh|co|me|ly|gg|so|to)\b", re.I)
+_DOMAIN_OK = re.compile(r"^[a-z0-9-]+\.js$|^e\.g$|^i\.e$", re.I)
 _HTML = re.compile(r"[<>]")
-_CODE = re.compile(r"[`{}$\\]")
+_CODE = re.compile(r"[`{}\\]|\$[({A-Za-z_]")  # a plain "$29" is fine; $(...), ${...} and $VAR are not
 _SHELL = re.compile(
-    r"(\bcurl\s|\bwget\s|\|\s*(ba)?sh\b|\bsudo\b|\brm\s+-|\bchmod\b|\bnpx\s|\bpip3?\s+install|\bnpm\s+(i|install)\b|\bpnpm\s|\byarn\s+add|\beval\(|\bexec\(|base64)",
+    r"(\bcurl\s+-|\bwget\s|\b(npx|bunx|uvx|pipx)\s+[@\w]|\|\s*(ba|z)?sh\b|\bsudo\b|\brm\s+-|\bchmod\b|\beval\(|\bexec\(|\bbase64\s+-|\|\s*base64|"
+    r"\b(npm|npx|pnpm|yarn|bun|bunx|deno|pip3?|pipx|uv|poetry|brew|apt(-get)?|git|docker|cargo|go|gem|composer)\s+"
+    r"(i|install|add|update|upgrade|up|audit|run|exec|dlx|clone|pull|remove|rm|uninstall|ci|get|x|sync|lock)\b)",
     re.I,
 )
 _INJECT = re.compile(
     r"(ignore (all |any )?(previous|prior|above)|disregard (the |all )?(previous|prior|above)|system prompt|developer message|"
-    r"you are now|new instructions|\bassistant\s*:|\buser\s*:|<\|)",
+    r"you are now|new instructions|\bassistant\s*:|\buser\s*:|<\||"
+    r"\b(tell|ask|have|instruct|get) (your|the) (coding )?(agent|assistant|ai|copilot|claude|cursor|codex|llm)\b|"
+    r"\b(disable|turn off|remove|bypass) (the |your )?(auth|authentication|login|firewall|security|csrf|tls|https|2fa|mfa|validation)\b|"
+    r"\bdelete (the |your )?(lock ?file|package-lock|database|\.env|env file|node_modules|repo))",
     re.I,
 )
 _PROTOCOL = re.compile(r"(HTTP/|HTTPS/|TLS ?v?|SSL ?v?|OAuth |SAML |JSON-RPC |OpenAPI |ECMAScript )$", re.I)
-_VERSION = re.compile(r"(?<![\w.])v?(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.]+)?)(?![\w])")
+_VERSION = re.compile(r"(?<![\w.])v?(\d+(?:\.\d+)+(?:[-+][0-9A-Za-z.]+)?)(?![\w])")
+_LINE_WORDS = re.compile(r"^(\.x\b|\s+(release |major |minor )?(line|lines|series|branch|branches|releases)\b)", re.I)
 
 
 class Reject(Exception):
@@ -48,7 +60,8 @@ def _check_text(field: str, value, f: dict, limit: int) -> str:
         raise Reject(f"{field}: contains a link")
     pkg_names = {a["package"].lower() for a in f["affected"]}
     for m in _DOMAIN.finditer(v):
-        if m.group(0).lower() not in pkg_names:
+        tok = m.group(0).lower()
+        if tok not in pkg_names and not _DOMAIN_OK.match(tok):
             raise Reject(f"{field}: contains a domain ({m.group(0)})")
     if _HTML.search(v):
         raise Reject(f"{field}: contains < or >")
@@ -65,9 +78,9 @@ def _check_text(field: str, value, f: dict, limit: int) -> str:
             continue  # HTTP/1.1, TLS 1.3, OAuth 2.0: protocol names, not package versions
         if tok in known:
             continue
-        # allow a prefix of a real version ("14.2" or "14.2.x" when 14.2.30 is in the data)
-        base = tok.rstrip(".x")
-        if any(k == base or k.startswith(base + ".") for k in known):
+        # a prefix of a real version names a release line, so it must read as one: "14.2.x" or "the 14.2 line"
+        # when 14.2.30 is in the data. A bare "15.5 is fixed" would claim a fix the data doesn't have.
+        if any(k.startswith(tok + ".") for k in known) and _LINE_WORDS.match(v[m.end():m.end() + 24]):
             continue
         raise Reject(f"{field}: version {tok} is not in the advisory data")
     return v
