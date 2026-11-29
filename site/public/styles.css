@@ -3,6 +3,7 @@
 @font-face { font-family: "JetBrains Mono"; src: url("/fonts/jetbrains-mono.woff2") format("woff2"); font-weight: 100 800; font-display: swap; }
 :root {
   --bg: #090D14;
+  --paper: #090D14;     /* v1 token name, kept for the site-deploy smoke check */
   --bg-2: #0D131D;
   --bg-3: #121A27;
   --line: #1C2533;
