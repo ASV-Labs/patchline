@@ -20,6 +20,17 @@ URGENCY_LABEL = {
 MANIFEST = {"npm": "package.json and the lockfile", "PyPI": "requirements.txt or pyproject.toml and any lock file"}
 
 
+# A version string from a feed. Every real OSV version (semver, PEP 440 incl. epochs, npm prereleases)
+# starts with a digit and has no spaces or punctuation beyond these; anything else could carry text into
+# the fix prompt a reader pastes into a coding agent, so it is dropped.
+_SAFE_VERSION = re.compile(r"v?\d[0-9A-Za-z.+!_~-]{0,63}")
+_SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{2,63}")
+
+
+def safe_version(v) -> bool:
+    return isinstance(v, str) and bool(_SAFE_VERSION.fullmatch(v))
+
+
 def now_utc() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
 
@@ -69,7 +80,7 @@ def fixed_versions(f: dict) -> list[tuple[str, str, list[str]]]:
     """[(ecosystem, package, [fixed versions])], one entry per package even if the feed lists several ranges."""
     out: dict[tuple[str, str], set] = {}
     for a in f["affected"]:
-        out.setdefault((a["ecosystem"], a["package"]), set()).update(a["fixed"])
+        out.setdefault((a["ecosystem"], a["package"]), set()).update(v for v in a["fixed"] if safe_version(v))
     return [(e, p, sorted(v, key=_vkey)) for (e, p), v in out.items()]
 
 
@@ -84,10 +95,22 @@ def _vkey(v: str):
 
 
 def fix_prompt(f: dict) -> str:
-    """Deterministic, built only from feed data. Never model-written (prompt-injection guard)."""
+    """Deterministic, built only from feed data. Never model-written (prompt-injection guard).
+
+    Every value interpolated here is checked again: versions must look like versions, and the
+    advisory id like an id. Package names come only from Patchline's own watchlist (collect.py).
+    """
     lines = []
     for eco, pkg, fixed in fixed_versions(f):
         where = MANIFEST.get(eco, "the dependency manifest")
+        unverified = any(a.get("fix_unverified") for a in f["affected"] if a["ecosystem"] == eco and a["package"] == pkg)
+        if not fixed and unverified:
+            lines.append(
+                f"The advisory says the {eco} package {pkg} has a fix, but its version string failed Patchline's format check, "
+                f"so no version is given here. List every place this project uses {pkg} and which version is installed, "
+                f"and report back so I can check the fixed version in the source advisory before upgrading."
+            )
+            continue
         if fixed:
             if len(fixed) == 1:
                 target = f"version {fixed[0]} or later"
@@ -106,7 +129,8 @@ def fix_prompt(f: dict) -> str:
                 f"There is no fixed release of the {eco} package {pkg} yet. Do not upgrade or remove it. "
                 f"List every place this project uses {pkg} and which version is installed, and report back so I can decide on a workaround."
             )
-    lines.append(f"Advisory: {f['id']}.")
+    aid = f["id"] if _SAFE_ID.fullmatch(str(f.get("id", ""))) else "see the Patchline page"
+    lines.append(f"Advisory: {aid}.")
     return " ".join(lines)
 
 

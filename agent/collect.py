@@ -30,6 +30,8 @@ UA = "patchline-collector/1 (+https://patchline.asv-labs.com/about)"
 
 SEVERITY_ORDER = {"CRITICAL": 4, "HIGH": 3, "MODERATE": 2, "MEDIUM": 2, "LOW": 1, "UNKNOWN": 0}
 
+from common import safe_version  # noqa: E402  (feed version strings reach the fix prompt; see common.py)
+
 
 def http_json(url: str, body: dict | None = None, timeout: int = 30, tries: int = 3):
     data = json.dumps(body).encode() if body is not None else None
@@ -108,17 +110,22 @@ def facts_from(v: dict, watch: dict[tuple[str, str], str], kev: dict[str, dict])
         if key not in watch:
             continue
         intro, fixed, last = [], [], []
+        dropped = 0
         for rng in a.get("ranges", []) or []:
             if rng.get("type") not in ("SEMVER", "ECOSYSTEM"):
                 continue
             for ev in rng.get("events", []):
-                if "introduced" in ev and ev["introduced"] != "0":
-                    intro.append(ev["introduced"])
-                if "fixed" in ev:
-                    fixed.append(ev["fixed"])
-                if "last_affected" in ev:
-                    last.append(ev["last_affected"])
+                for k, bucket in (("introduced", intro), ("fixed", fixed), ("last_affected", last)):
+                    if k not in ev or (k == "introduced" and ev[k] == "0"):
+                        continue
+                    if safe_version(ev[k]):
+                        bucket.append(ev[k])
+                    else:  # never let a malformed feed string into the data or the fix prompt
+                        dropped += 1
         versions.update(intro + fixed + last)
+        row_extra = {"dropped_versions": dropped} if dropped else {}
+        if dropped and not fixed and any("fixed" in ev for rng in a.get("ranges", []) or [] for ev in rng.get("events", [])):
+            row_extra["fix_unverified"] = True
         affected.append({
             "ecosystem": eco,
             "package": name,
@@ -127,6 +134,7 @@ def facts_from(v: dict, watch: dict[tuple[str, str], str], kev: dict[str, dict])
             "fixed": fixed,
             "last_affected": last,
             "purl": pkg.get("purl"),
+            **row_extra,
         })
     if not affected:
         return None
