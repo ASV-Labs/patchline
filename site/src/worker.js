@@ -107,7 +107,8 @@ async function sponsors(env) { return (await dataFile(env, "sponsors.json")) || 
 async function briefDates(env) { return ((await dataFile(env, "briefs/index.json")) || { dates: [] }).dates; }
 
 function activeSponsor(list, date) {
-  return (list || []).find((s) => s.approved && s.start <= date && date <= s.end) || null;
+  return (list || []).find((s) => s && s.approved === true && typeof s.url === "string" && /^https:\/\/[^\s"<>]+$/.test(s.url)
+    && typeof s.name === "string" && typeof s.line === "string" && s.line.length <= 160 && s.start <= date && date <= s.end) || null;
 }
 
 function ptDate(d = new Date()) {
@@ -670,6 +671,7 @@ async function publishHook(request, env, ctx) {
     env.DB.prepare("INSERT INTO publishes (sha, run_id, date, sig) VALUES (?, ?, ?, ?)").bind(sha, String(run_id || "").slice(0, 40), date, sig),
     env.DB.prepare("INSERT INTO meta (key, value) VALUES ('data_sha', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(sha),
   ]);
+  ctx.waitUntil(env.DB.prepare("DELETE FROM attempts WHERE created_at < ?").bind(new Date(Date.now() - 2 * 864e5).toISOString()).run().catch(() => {}));
   let send = null;
   if (send_brief) send = await sendBrief(env, date, sha);
   return json(200, { ok: true, sha, send });
