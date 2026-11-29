@@ -8,6 +8,6 @@
   "workers_dev": false,
   "d1_databases": [{ "binding": "DB", "database_name": "patchline", "database_id": "41362187-32b2-49c0-a07a-2c4e4f73823e" }],
   "observability": { "enabled": true }
-  // Secrets (set by Keymaster, never in this file): RESEND_API_KEY, PUBLISH_SIGNING_KEY, TURNSTILE_SECRET
+  // Secrets (set by Keymaster, never in this file): RESEND_API_KEY, PUBLISH_SIGNING_KEY, TURNSTILE_SECRET, IP_SALT, STRIPE_WEBHOOK_SECRET
   // Non-secret config lives in D1 meta as cfg:EMAIL_FROM, cfg:POSTAL_ADDRESS, cfg:SPONSOR_PAYMENT_LINK, cfg:TURNSTILE_SITEKEY
 }

@@ -71,13 +71,15 @@ The profile `patchline` is in ASV-Labs/site-deploy. Keymaster's token goes at `d
 DRY_RUN=1 FIRST_DEPLOY=1 site-deploy.sh deploy patchline ASV-Labs/patchline <main sha>
 DRY_RUN=0 FIRST_DEPLOY=1 site-deploy.sh deploy patchline ASV-Labs/patchline <main sha>
 ```
-Then Keymaster sets the Worker secrets `RESEND_API_KEY`, `PUBLISH_SIGNING_KEY` and `TURNSTILE_SECRET`.
+Then Keymaster sets the Worker secrets `RESEND_API_KEY`, `PUBLISH_SIGNING_KEY`, `TURNSTILE_SECRET`, `IP_SALT` (32+ random bytes) and `STRIPE_WEBHOOK_SECRET`.
 
-The D1 database `patchline` (id `41362187-32b2-49c0-a07a-2c4e4f73823e`) already exists with its schema applied. Non-secret config lives in D1 `meta` as `cfg:EMAIL_FROM`, `cfg:POSTAL_ADDRESS`, `cfg:SPONSOR_PAYMENT_LINK` and `cfg:TURNSTILE_SITEKEY`. Changing these needs no redeploy.
+The D1 database `patchline` (id `41362187-32b2-49c0-a07a-2c4e4f73823e`) already exists with its schema applied. Non-secret config lives in D1 `meta` as `cfg:EMAIL_FROM`, `cfg:POSTAL_ADDRESS`, `cfg:SPONSOR_PAYMENT_LINK`, `cfg:SPONSOR_PAYMENT_LINK_ID` (optional; defaults to the live link's id), `cfg:SPONSOR_REVIEW_EMAIL` (optional) and `cfg:TURNSTILE_SITEKEY`. The Worker creates its sponsor tables itself on first use. Changing these needs no redeploy.
 
 ## 4. Day to day
 
-- **Sponsors:** a payment arrives in Stripe, then the sponsor emails saltyengineer@asv-labs.com. Charles approves, and the entry goes into `patchline-data/sponsors.json` as `{"name","url","line","start","end","approved":true}`.
+- **Sponsors:** the sponsor pays through the Stripe payment link (`cfg:SPONSOR_PAYMENT_LINK`), entering their name, link and line at checkout. Stripe calls `POST /api/stripe/webhook`; the Worker stores the order in D1 `sponsor_orders` as `paid` and emails the reviewer (`cfg:SPONSOR_REVIEW_EMAIL`, default saltyengineer@asv-labs.com) a one-click review link. **Approve** schedules the next open 7-day slot and emails the buyer the dates. **Decline** marks it declined and links to the payment in Stripe; a person issues the refund there, and the `charge.refunded` event marks the order refunded. Sponsors are no longer kept in patchline-data.
+  - One-time setup (Charles / Keymaster): in Stripe, add a webhook endpoint `https://patchline.asv-labs.com/api/stripe/webhook` for `checkout.session.completed`, `checkout.session.async_payment_succeeded` and `charge.refunded`. Keymaster stores its signing secret as the Worker secret `STRIPE_WEBHOOK_SECRET`. Until it is set the endpoint answers 503 and nothing is recorded.
+  - The payment link needs three text custom fields with keys `sponsorname` (max 60), `sponsorurl` (max 200) and `sponsorline` (max 120).
 - **Social:** the agent drafts `social/<date>.json` every morning. A person or the social bot posts it.
 - **Email cap:** Resend's free plan allows 100 emails a day. The Worker stops at 90 and tells new signups to use RSS. Upgrading is spend, so it's Charles's call.
 - **Something wrong:** the publish job prints to the Command group, and the watchdog fires after 7 quiet hours. Each run record in `runs/` says what was rejected and why.

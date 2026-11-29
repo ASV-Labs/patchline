@@ -12,10 +12,14 @@ const MAX_STACK_PKGS = 300;
 const HERO_FRAMES = { d: 96, m: 72 }; // scroll-hero frame counts in public/hero/{d,m}/NNN.webp
 const OSV_BATCH = "https://api.osv.dev/v1/querybatch";
 
-const CFG_KEYS = ["EMAIL_FROM", "POSTAL_ADDRESS", "SPONSOR_PAYMENT_LINK", "TURNSTILE_SITEKEY", "CF_BEACON_TOKEN"];
+const CFG_KEYS = ["EMAIL_FROM", "POSTAL_ADDRESS", "SPONSOR_PAYMENT_LINK", "SPONSOR_PAYMENT_LINK_ID", "SPONSOR_REVIEW_EMAIL", "TURNSTILE_SITEKEY", "CF_BEACON_TOKEN"];
+// The live $29 Stripe payment link (not a secret: its URL is on /sponsor). cfg:SPONSOR_PAYMENT_LINK_ID overrides it.
+const SPONSOR_PLINK = "plink_1UgzKWPXkmSGPbXBnzOpExad";
+const SPONSOR_DAYS = 7;
+const SPONSOR_REVIEWER = "saltyengineer@asv-labs.com";
 
 // Non-secret settings can live in D1 (meta key "cfg:NAME") so they change without a redeploy.
-// Secrets (RESEND_API_KEY, PUBLISH_SIGNING_KEY, TURNSTILE_SECRET) only ever come from Worker secrets.
+// Secrets (RESEND_API_KEY, PUBLISH_SIGNING_KEY, TURNSTILE_SECRET, STRIPE_WEBHOOK_SECRET, IP_SALT) only ever come from Worker secrets.
 async function withConfig(env) {
   const out = Object.create(env);
   try {
@@ -48,6 +52,8 @@ async function route(request, env, ctx, url) {
   const m = request.method;
 
   if (p === "/internal/publish") return m === "POST" ? publishHook(request, env, ctx) : text(405, "Method not allowed");
+  if (p === "/api/stripe/webhook") return m === "POST" ? stripeWebhook(request, env, ctx) : text(405, "Method not allowed");
+  if (p === "/sponsor/review") return sponsorReview(request, env, url);
   if (p === "/api/stack" && m === "POST") return stackWatchApi(request, env);
   if (p === "/subscribe" && m === "POST") return subscribe(request, env, url);
   if (p === "/confirm") return confirm(request, env, url);
@@ -111,7 +117,17 @@ async function dataFile(env, path, sha) {
 async function index(env) { return (await dataFile(env, "index.json")) || { advisories: [], count: 0 }; }
 async function runs(env) { return (await dataFile(env, "runs/index.json")) || { runs: [] }; }
 async function hardening(env) { return (await dataFile(env, "hardening.json")) || []; }
-async function sponsors(env) { return (await dataFile(env, "sponsors.json")) || []; }
+// Sponsors live in D1 (written by the Stripe webhook, approved by a person), not in the data repo.
+async function sponsors(env) {
+  try {
+    await ensureSponsorSchema(env);
+    return ((await env.DB.prepare("SELECT sponsor_name AS name, sponsor_url AS url, sponsor_line AS line, start, end FROM sponsor_orders WHERE status = 'approved' AND end >= ? ORDER BY start").bind(ptDate()).all()).results || [])
+      .map((r) => ({ ...r, approved: true }));
+  } catch (e) {
+    console.error("sponsors", String(e).slice(0, 200));
+    return [];
+  }
+}
 async function briefDates(env) { return ((await dataFile(env, "briefs/index.json")) || { dates: [] }).dates; }
 
 function activeSponsor(list, date) {
@@ -411,27 +427,30 @@ function fmtDateTime(s) {
 
 async function sponsorPage(env) {
   const [idx, subs, rs, sp] = await Promise.all([index(env), subscriberCount(env), runs(env), sponsors(env)]);
-  const booked = (sp || []).filter((s) => s.approved && s.end >= ptDate());
   const link = env.SPONSOR_PAYMENT_LINK || "";
+  let next = addDays(ptDate(), 1);
+  try { next = await nextOpenStart(env); } catch (_) {}
+  const scheduled = rs.runs.filter((r) => r.label === "scheduled").length;
   const body = `<section class="wrap narrow">
   <h1 class="display">Sponsor the brief</h1>
-  <p class="lede">One sponsor line in the 6 a.m. email and on every brief page for 7 days. $29. Self-serve.</p>
+  <p class="lede">One sponsor line in the 6 a.m. email and on every brief page for 7 days, marked "Sponsor". $29. One sponsor at a time.</p>
   <h2 class="section-h">Audience, as of right now</h2>
   <table class="facts"><tbody>
   <tr><th scope="row">Confirmed subscribers</th><td class="mono">${subs} <cite class="sub">live count from the subscriber database, double opt-in only</cite></td></tr>
   <tr><th scope="row">Advisories in the library</th><td class="mono"><a href="https://github.com/${DATA_REPO}">${idx.count}</a></td></tr>
-  <tr><th scope="row">Agent runs so far</th><td class="mono"><a href="/log">${rs.runs.length}</a></td></tr>
+  <tr><th scope="row">Agent runs so far</th><td class="mono"><a href="/log">${rs.runs.length}</a> <cite class="sub">${scheduled} scheduled, ${rs.runs.length - scheduled} started by hand</cite></td></tr>
   </tbody></table>
   <p class="honesty">Patchline launched on November 29, 2026. These numbers are small and real, and they're live. We don't estimate impressions or promise clicks.</p>
   <h2 class="section-h">How it works</h2>
   <ol class="spine compact">
-    <li><span class="n">01</span><div><p>Pay $29 with the button below (Stripe).</p></div></li>
-    <li><span class="n">02</span><div><p>Email your one-line message (up to 120 characters) and the URL to <a href="mailto:saltyengineer@asv-labs.com?subject=Patchline%20sponsor">saltyengineer@asv-labs.com</a>.</p></div></li>
-    <li><span class="n">03</span><div><p>A person reviews it within 24 hours. Security tools, developer tools and hosting fit. No scanners that scan sites you don't own, no crypto, nothing misleading. Declined means a full refund.</p></div></li>
-    <li><span class="n">04</span><div><p>Your line runs for 7 days from the next brief, marked "Sponsor".</p></div></li>
+    <li><span class="n">01</span><div><p>Pay $29 through Stripe. Checkout asks for your sponsor name, your link and one line of up to 120 characters.</p></div></li>
+    <li><span class="n">02</span><div><p>A person reviews it within 24 hours. Security tools, developer tools and hosting fit. No scanners for sites you don't own, no crypto, nothing misleading. Declined means a full refund.</p></div></li>
+    <li><span class="n">03</span><div><p>Approved lines run for 7 days from the next open date, and you get an email with the dates.</p></div></li>
   </ol>
   ${link ? `<p><a class="primary button" href="${esc(link)}" rel="noopener">Book a 7-day slot, $29</a></p>` : `<p class="honesty">Booking opens shortly. Email <a href="mailto:saltyengineer@asv-labs.com?subject=Patchline%20sponsor">saltyengineer@asv-labs.com</a> to hold a slot.</p>`}
-  <p class="fine">${booked.length} slot${booked.length === 1 ? "" : "s"} currently booked. Sponsors never influence what's covered or how.</p>
+  <h2 class="section-h">Booked</h2>
+  ${sp.length ? `<table class="facts"><tbody>${sp.map((x) => `<tr><th scope="row" class="mono">${esc(x.start)} to ${esc(x.end)}</th><td>${esc(x.name)}</td></tr>`).join("")}</tbody></table>` : `<p>No slots booked yet.</p>`}
+  <p class="fine">Next open slot starts ${esc(fmtDate(next))}. Sponsors never influence what's covered or how.</p>
   </section>`;
   return html(200, renderPage({ title: "Sponsor | Patchline", description: "A 7-day sponsor line in the Patchline brief, $29, with live audience numbers.", path: "/sponsor", body, env }));
 }
@@ -445,7 +464,7 @@ async function aboutPage(env) {
     <li><span class="n">01</span><div><h2>Who it's for</h2><p>People shipping apps with Claude Code, Cursor, Codex, Hermes and similar tools. You didn't hand-pick most of your dependencies, and you aren't paid to read security feeds. Patchline reads them for you and tells you, in plain English, which ones matter and exactly what to tell your coding agent.</p></div></li>
     <li><span class="n">02</span><div><h2>What the agent does each day without anyone</h2><p>Four times a day: it pulls advisories for about ${esc(String(countPackages(idx)))} watched packages, writes plain-English copy for new ones, has its copy checked by a validator, and publishes everything as a public commit. Every morning it builds the brief, emails it to subscribers and drafts a social post. Quiet runs skip the model entirely and cost nothing.</p></div></li>
     <li><span class="n">03</span><div><h2>Where the data comes from</h2><p><a href="https://osv.dev">OSV.dev</a>, which includes the GitHub Advisory Database (CC-BY 4.0), and CISA's Known Exploited Vulnerabilities catalog. Facts are copied by a script and never touched by a model. Stack Watch checks your packages against the OSV API live.</p></div></li>
-    <li><span class="n">04</span><div><h2>How it makes its first $100</h2><p>Self-serve sponsor slots: $29 for 7 days in the brief, paid through Stripe. Four slots clears $100. Later: a paid tier with private stack alerts for teams.</p></div></li>
+    <li><span class="n">04</span><div><h2>How it makes its first $100</h2><p>Sponsor slots: $29 for 7 days in the brief, one sponsor at a time. The sponsor pays through Stripe; the payment is recorded automatically and a person approves the line with one click. Four weeks of slots clears $100. Later: a paid tier with private stack alerts for teams.</p></div></li>
     <li><span class="n">05</span><div><h2>What a person still does by hand</h2><p>Approves each sponsor line before it runs. Posts the agent's social drafts. Reviews the watchlist, the validator and the code changes the agent proposes. Handles refunds and email.</p></div></li>
   </ol>
   <h2 class="section-h">What it is not</h2>
@@ -656,7 +675,7 @@ function emailShell(inner, token, env) {
   return `<!doctype html><html><body style="margin:0;background:#F3EFE6;font-family:Georgia,serif;color:#16130F"><div style="max-width:600px;margin:0 auto;padding:28px 20px">
   <p style="font:bold 13px/1 ui-monospace,Menlo,monospace;letter-spacing:.08em;text-transform:uppercase;border-bottom:2px solid #16130F;padding-bottom:10px">Patchline</p>
   <div style="font:16px/1.55 Georgia,serif">${inner}</div>
-  <p style="margin-top:32px;border-top:1px solid #16130F;padding-top:12px;font:12px/1.5 -apple-system,Segoe UI,sans-serif;color:#555">Patchline by ASV Labs${addr ? `, ${addr}` : ""}. Not professional security advice; check every change before you ship it. <a href="${SITE}/unsubscribe?t=${token}" style="color:#555">Unsubscribe in one click</a>.</p>
+  <p style="margin-top:32px;border-top:1px solid #16130F;padding-top:12px;font:12px/1.5 -apple-system,Segoe UI,sans-serif;color:#555">Patchline by ASV Labs${addr ? `, ${addr}` : ""}. Not professional security advice; check every change before you ship it. ${token ? `<a href="${SITE}/unsubscribe?t=${token}" style="color:#555">Unsubscribe</a>.` : ""}</p>
   </div></body></html>`;
 }
 
@@ -675,7 +694,7 @@ async function sendEmails(env, msgs) {
   for (let i = 0; i < msgs.length; i += 100) {
     const chunk = msgs.slice(i, i + 100).map((m) => ({
       from: env.EMAIL_FROM, to: [m.to], subject: m.subject, html: m.html, text: m.text.replace("{POSTAL}", env.POSTAL_ADDRESS || ""),
-      headers: { "List-Unsubscribe": `<${SITE}/unsubscribe?t=${m.token}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" },
+      ...(m.token ? { headers: { "List-Unsubscribe": `<${SITE}/unsubscribe?t=${m.token}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" } } : {}),
     }));
     const r = await fetch("https://api.resend.com/emails/batch", { method: "POST", headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, "Content-Type": "application/json" }, body: JSON.stringify(chunk) });
     if (!r.ok) { console.error("resend batch failed", r.status, (await r.text()).slice(0, 300)); break; }
@@ -727,7 +746,7 @@ async function sendBrief(env, date, sha) {
   }
   const brief = await dataFile(env, `briefs/${date}.json`, sha);
   if (!brief) { await env.DB.prepare("UPDATE sends SET status = 'no-brief' WHERE date = ?").bind(date).run(); return { status: "no-brief" }; }
-  const [idx, checks, sp] = await Promise.all([dataFile(env, "index.json", sha), dataFile(env, "hardening.json", sha), dataFile(env, "sponsors.json", sha).catch(() => null)]);
+  const [idx, checks, sp] = await Promise.all([dataFile(env, "index.json", sha), dataFile(env, "hardening.json", sha), sponsors(env)]);
   const subs = (await env.DB.prepare("SELECT email, token FROM subscribers WHERE status = 'active' ORDER BY id").all()).results || [];
   const day = ptDate();
   const used = ((await env.DB.prepare("SELECT count FROM email_days WHERE day = ?").bind(day).first()) || {}).count || 0;
@@ -752,6 +771,186 @@ function renderBriefEmail(brief, idx, checks, sponsor) {
   if (sponsor) h += `<p style="margin-top:24px;font-size:14px;color:#555">Sponsor: <a href="${esc(sponsor.url)}" style="color:#555">${esc(sponsor.name)}</a>, ${esc(sponsor.line)}</p>`;
   const t = [brief.quiet ? "Nothing new in the last 24 hours. Quiet days are normal." : `${news.length} new:`, ...news.map((a) => `- ${a.headline}\n  ${SITE}/a/${a.id}`), top ? `\nMost serious this fortnight:\n- ${top.headline}\n  ${SITE}/a/${top.id}` : "", check ? `\nToday's check: ${check.title}\n${SITE}/brief/${brief.date}` : "", sponsor ? `\nSponsor: ${sponsor.name}, ${sponsor.line} ${sponsor.url}` : ""].join("\n");
   return { subject, htmlBody: h, textBody: t };
+}
+
+// ---------------------------------------------------------------- sponsors: Stripe webhook and review
+// Money path: the sponsor pays through the Stripe payment link and enters name, link and line at checkout.
+// Stripe calls the webhook; the order is stored as "paid" and the reviewer gets an email with one-click
+// approve and decline links. Approval schedules the next open 7-day slot. Refunds stay a person's job in
+// Stripe; the webhook only records them and pulls the slot.
+let sponsorSchemaReady = false;
+async function ensureSponsorSchema(env) {
+  if (sponsorSchemaReady) return;
+  await env.DB.batch([
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS sponsor_orders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL UNIQUE, payment_intent TEXT, livemode INTEGER,
+      buyer_email TEXT, buyer_name TEXT, amount INTEGER, currency TEXT,
+      sponsor_name TEXT, sponsor_url TEXT, sponsor_line TEXT,
+      status TEXT NOT NULL CHECK (status IN ('paid','approved','declined','refunded')),
+      start TEXT, end TEXT, review_token TEXT NOT NULL UNIQUE,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), reviewed_at TEXT)`),
+    env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_sponsor_status ON sponsor_orders(status, start)"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS stripe_events (id TEXT PRIMARY KEY, type TEXT NOT NULL, received_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')))"),
+  ]);
+  sponsorSchemaReady = true;
+}
+
+// Stripe-Signature: t=<unix>,v1=<hex hmac-sha256 of "t.payload">[,v1=...]. Five-minute tolerance, like Stripe's SDKs.
+async function stripeSignatureOk(secret, header, raw) {
+  const parts = Object.create(null);
+  const v1 = [];
+  for (const kv of String(header || "").split(",")) {
+    const i = kv.indexOf("=");
+    if (i < 0) continue;
+    const k = kv.slice(0, i).trim(), v = kv.slice(i + 1).trim();
+    if (k === "v1") v1.push(v); else parts[k] = v;
+  }
+  const t = parts.t;
+  if (!/^\d{9,11}$/.test(t || "") || !v1.length) return false;
+  if (Math.abs(Date.now() / 1000 - Number(t)) > 300) return false;
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+  const msg = new TextEncoder().encode(`${t}.${raw}`);
+  for (const sig of v1) {
+    if (/^[0-9a-f]{64}$/.test(sig) && (await crypto.subtle.verify("HMAC", key, hexToBytes(sig), msg))) return true;
+  }
+  return false;
+}
+
+function customField(session, key) {
+  const f = (session.custom_fields || []).find((x) => x && x.key === key);
+  const v = f && f.text && typeof f.text.value === "string" ? f.text.value : "";
+  return v.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function cleanSponsorUrl(u) {
+  u = (u || "").trim();
+  if (u && !/^https?:\/\//i.test(u)) u = `https://${u}`;
+  try {
+    const x = new URL(u);
+    if (x.protocol !== "https:" || !x.hostname.includes(".") || u.length > 200 || /[\s"<>]/.test(u)) return "";
+    return x.toString();
+  } catch (_) { return ""; }
+}
+
+async function stripeWebhook(request, env, ctx) {
+  if (!env.STRIPE_WEBHOOK_SECRET) return json(503, { error: "not configured" });
+  const raw = await request.text();
+  if (raw.length > 256 * 1024) return json(413, { error: "too large" });
+  if (!(await stripeSignatureOk(env.STRIPE_WEBHOOK_SECRET, request.headers.get("stripe-signature"), raw))) return json(400, { error: "bad signature" });
+  let ev;
+  try { ev = JSON.parse(raw); } catch (_) { return json(400, { error: "bad json" }); }
+  if (!ev || typeof ev.id !== "string" || typeof ev.type !== "string" || !ev.data || !ev.data.object) return json(400, { error: "bad event" });
+  await ensureSponsorSchema(env);
+  // Stripe retries until it gets a 2xx; an event id is processed once.
+  const fresh = await env.DB.prepare("INSERT INTO stripe_events (id, type) VALUES (?, ?) ON CONFLICT(id) DO NOTHING").bind(ev.id.slice(0, 100), ev.type.slice(0, 80)).run();
+  if (!fresh.meta || fresh.meta.changes === 0) return json(200, { ok: true, duplicate: true });
+  const o = ev.data.object;
+  try {
+    if (ev.type === "checkout.session.completed" || ev.type === "checkout.session.async_payment_succeeded") {
+      const plink = env.SPONSOR_PAYMENT_LINK_ID || SPONSOR_PLINK;
+      if (o.payment_link !== plink) return json(200, { ok: true, ignored: "not the sponsor payment link" });
+      if (o.payment_status !== "paid") return json(200, { ok: true, ignored: `payment_status ${o.payment_status}` });
+      const token = randomToken();
+      const order = {
+        session_id: String(o.id).slice(0, 200), payment_intent: typeof o.payment_intent === "string" ? o.payment_intent.slice(0, 100) : null,
+        livemode: o.livemode ? 1 : 0, buyer_email: ((o.customer_details && o.customer_details.email) || "").slice(0, 254),
+        buyer_name: ((o.customer_details && o.customer_details.name) || "").slice(0, 120), amount: Number(o.amount_total) || 0,
+        currency: String(o.currency || "").slice(0, 8), sponsor_name: customField(o, "sponsorname").slice(0, 60),
+        sponsor_url: cleanSponsorUrl(customField(o, "sponsorurl")), sponsor_line: customField(o, "sponsorline").slice(0, 120),
+      };
+      const ins = await env.DB.prepare(`INSERT INTO sponsor_orders (session_id, payment_intent, livemode, buyer_email, buyer_name, amount, currency,
+        sponsor_name, sponsor_url, sponsor_line, status, review_token) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paid', ?) ON CONFLICT(session_id) DO NOTHING`)
+        .bind(order.session_id, order.payment_intent, order.livemode, order.buyer_email, order.buyer_name, order.amount, order.currency,
+          order.sponsor_name, order.sponsor_url, order.sponsor_line, token).run();
+      if (!ins.meta || !ins.meta.changes) return json(200, { ok: true, order: "already recorded" });
+      ctx.waitUntil(sponsorEmails(env, order, token).catch((e) => console.error("sponsor email", String(e).slice(0, 200))));
+      return json(200, { ok: true, order: "recorded" });
+    }
+    if (ev.type === "charge.refunded" && typeof o.payment_intent === "string") {
+      await env.DB.prepare("UPDATE sponsor_orders SET status = 'refunded', reviewed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE payment_intent = ?").bind(o.payment_intent).run();
+      return json(200, { ok: true, order: "refunded" });
+    }
+    return json(200, { ok: true, ignored: ev.type });
+  } catch (e) {
+    // let Stripe retry: forget the event id so the retry is processed
+    await env.DB.prepare("DELETE FROM stripe_events WHERE id = ?").bind(ev.id.slice(0, 100)).run().catch(() => {});
+    throw e;
+  }
+}
+
+async function sponsorEmails(env, order, token) {
+  const review = `${SITE}/sponsor/review?t=${token}`;
+  const reviewer = env.SPONSOR_REVIEW_EMAIL || SPONSOR_REVIEWER;
+  const rows = [["Sponsor", order.sponsor_name || "(not given)"], ["Link", order.sponsor_url || "(not given or not https)"], ["Line", order.sponsor_line || "(not given)"],
+    ["Paid", `${(order.amount / 100).toFixed(2)} ${order.currency.toUpperCase()}${order.livemode ? "" : " (TEST MODE)"}`], ["Buyer", `${order.buyer_name} <${order.buyer_email}>`]];
+  const msgs = [{
+    to: reviewer, token: null, kind: "sponsor",
+    subject: `Patchline sponsor to review: ${order.sponsor_name || order.buyer_email || "new order"}`,
+    text: `${rows.map(([k, v]) => `${k}: ${v}`).join("\n")}\n\nApprove or decline (one click each): ${review}\nDecline means a full refund, which you issue in Stripe.`,
+    html: `<table>${rows.map(([k, v]) => `<tr><td style="padding:2px 12px 2px 0;color:#555">${esc(k)}</td><td>${esc(v)}</td></tr>`).join("")}</table><p><a href="${review}" style="font-weight:bold">Review and approve or decline</a></p><p style="color:#555">Decline means a full refund, which you issue in Stripe.</p>`,
+  }];
+  if (order.buyer_email && EMAIL_RE.test(order.buyer_email)) msgs.push({
+    to: order.buyer_email, token: null, kind: "sponsor",
+    subject: "Patchline: we got your sponsor booking",
+    text: `Thanks for booking a Patchline sponsor slot.\n\nA person reviews your line within 24 hours and emails you the dates. If it's declined you get a full refund.\n\nYour line: ${order.sponsor_line || "(none given: reply to this email with it)"}\nLink: ${order.sponsor_url || "(none given: reply with it)"}\n\nQuestions: reply to this email.`,
+    html: `<p>Thanks for booking a Patchline sponsor slot.</p><p>A person reviews your line within 24 hours and emails you the dates. If it's declined you get a full refund.</p><p>Your line: ${esc(order.sponsor_line || "(none given: reply to this email with it)")}<br>Link: ${esc(order.sponsor_url || "(none given: reply with it)")}</p>`,
+  });
+  return sendEmails(env, msgs.map((m) => ({ ...m, html: emailShell(m.html, null, env) })));
+}
+
+// Next open 7-day slot: starts tomorrow (Pacific) or the day after the last booked slot ends.
+async function nextOpenStart(env) {
+  const tomorrow = addDays(ptDate(), 1);
+  const r = await env.DB.prepare("SELECT MAX(end) AS e FROM sponsor_orders WHERE status = 'approved'").first();
+  return r && r.e && r.e >= tomorrow ? addDays(r.e, 1) : tomorrow;
+}
+
+function addDays(d, n) {
+  const t = new Date(`${d}T12:00:00Z`);
+  t.setUTCDate(t.getUTCDate() + n);
+  return t.toISOString().slice(0, 10);
+}
+
+async function sponsorReview(request, env, url) {
+  const t = url.searchParams.get("t") || "";
+  if (!/^[a-f0-9]{48}$/.test(t)) return notFound();
+  await ensureSponsorSchema(env);
+  const o = await env.DB.prepare("SELECT * FROM sponsor_orders WHERE review_token = ?").bind(t).first();
+  if (!o) return notFound();
+  const page = (h) => noStore(html(200, renderPage({ title: "Sponsor review | Patchline", path: "/sponsor/review", noindex: true, env, body: `<section class="wrap narrow">${h}</section>` })));
+  if (request.method === "POST") {
+    if (!sameOrigin(request)) return text(403, "Forbidden");
+    const form = await request.formData().catch(() => null);
+    const action = form && form.get("action");
+    if (o.status !== "paid") return page(`<h1 class="display">Already ${esc(o.status)}.</h1>`);
+    if (action === "approve") {
+      if (!o.sponsor_url || !o.sponsor_line || !o.sponsor_name) return page(`<h1 class="display">Can't approve yet.</h1><p>The order is missing a name, an https link or a line. Get them from the buyer, then fix the row with Kit.</p>`);
+      const start = await nextOpenStart(env);
+      const end = addDays(start, SPONSOR_DAYS - 1);
+      await env.DB.prepare("UPDATE sponsor_orders SET status = 'approved', start = ?, end = ?, reviewed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ? AND status = 'paid'").bind(start, end, o.id).run();
+      let mailed = { sent: 0 };
+      if (o.buyer_email && EMAIL_RE.test(o.buyer_email)) mailed = await sendEmails(env, [{ to: o.buyer_email, token: null, kind: "sponsor", subject: "Patchline: your sponsor line is approved",
+        text: `Approved. Your line runs ${start} to ${end} (Pacific), in the 6 a.m. brief and on the brief pages, marked "Sponsor".\n\n${o.sponsor_name}, ${o.sponsor_line} ${o.sponsor_url}`,
+        html: emailShell(`<p>Approved. Your line runs <strong>${esc(start)} to ${esc(end)}</strong> (Pacific), in the 6 a.m. brief and on the brief pages, marked "Sponsor".</p><p>${esc(o.sponsor_name)}, ${esc(o.sponsor_line)}</p>`, null, env) }]);
+      return page(`<h1 class="display">Approved.</h1><p>Runs ${esc(start)} to ${esc(end)}. ${mailed.sent ? "The buyer has been emailed the dates." : `The email to the buyer didn't go out; send them the dates by hand (${esc(o.buyer_email || "no email on the order")}).`}</p>`);
+    }
+    if (action === "decline") {
+      await env.DB.prepare("UPDATE sponsor_orders SET status = 'declined', reviewed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ? AND status = 'paid'").bind(o.id).run();
+      const pi = o.payment_intent ? `https://dashboard.stripe.com/${o.livemode ? "" : "test/"}payments/${encodeURIComponent(o.payment_intent)}` : "https://dashboard.stripe.com/payments";
+      return page(`<h1 class="display">Declined.</h1><p>Now refund it in full in Stripe: <a href="${esc(pi)}" rel="noopener">open the payment</a>. When Stripe confirms the refund, the order is marked refunded here automatically.</p>`);
+    }
+    return page(`<h1 class="display">Pick approve or decline.</h1>`);
+  }
+  const rows = [["Status", o.status], ["Sponsor", o.sponsor_name], ["Link", o.sponsor_url], ["Line", o.sponsor_line], ["Paid", `${(o.amount / 100).toFixed(2)} ${String(o.currency).toUpperCase()}${o.livemode ? "" : " (test mode)"}`], ["Buyer", `${o.buyer_name} <${o.buyer_email}>`], ["Slot", o.start ? `${o.start} to ${o.end}` : `next open: ${await nextOpenStart(env)}`]];
+  return page(`<h1 class="display">Sponsor review</h1><table class="facts"><tbody>${rows.map(([k, v]) => `<tr><th scope="row">${esc(k)}</th><td>${esc(v || "(not given)")}</td></tr>`).join("")}</tbody></table>
+  <p class="fine">Approve only security tools, developer tools and hosting. No scanners for sites the buyer doesn't own, no crypto, nothing misleading.</p>
+  ${o.status === "paid" ? `<form method="post" action="/sponsor/review?t=${t}" class="form-row"><button class="primary" name="action" value="approve" type="submit">Approve</button><button name="action" value="decline" type="submit">Decline</button></form>` : ""}`);
+}
+
+function noStore(res) {
+  const r = new Response(res.body, res);
+  r.headers.set("Cache-Control", "no-store");
+  return r;
 }
 
 // ---------------------------------------------------------------- utilities
