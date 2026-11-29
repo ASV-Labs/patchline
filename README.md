@@ -9,7 +9,9 @@
   <a href="https://github.com/ASV-Labs/patchline-data">Public data</a>
 </p>
 
-![Patchline front page: a scroll-driven hero in which a developer goes from a red-lit 2 a.m. screen to calm blue 6 a.m. light, over the headline "You shipped with AI. You inherited hundreds of packages."](docs/screenshots/home.png)
+![Patchline front page: a masthead with the day's lead advisory, today's hardening check, and Stack Watch](docs/screenshots/home.png)
+
+> Screenshots below are from before the Nov 29 night-desk redesign and audit fixes; they will be retaken from production after the deploy.
 
 ## What Patchline is
 
@@ -29,13 +31,13 @@ All of it is run by one agent on a schedule. A person approves sponsor lines wit
 
 Paste or drop a lockfile (npm, pnpm, yarn v1 or berry, bun, uv, poetry, Pipfile) or a `package.json` or `requirements.txt` and see which advisories affect the exact versions you ship. The file is parsed in your browser; only package names and versions are sent, checked against [OSV.dev](https://osv.dev), and not kept. Every hit is rated and ranked together, including old advisories outside Patchline's library, which link to OSV.dev with their severity and fixed version. Big lockfiles go in batches of 300 (up to 3,000 packages), direct dependencies first.
 
-![Stack Watch results for a stock Next.js 15.4 app: four "Patch now" remote code execution advisories at the top, including one from outside the library rated from OSV, each with its fixed versions](docs/screenshots/stack-watch.png)
+![Stack Watch results for a stock Next.js 15.4 app: three "Patch now" remote code execution advisories at the top, each with its fixed versions](docs/screenshots/stack-watch.png)
 
 ## Every advisory, in plain English
 
 | Advisory page | Library |
 |---|---|
-| ![An advisory page: verdict headline, urgency, plain-English explanation, who's exposed, the data-only fix prompt with a copy button, and the facts table from the feed](docs/screenshots/advisory.png) | ![The library: a ruled index of advisories, filterable by layer and severity, with how many still await plain-English copy](docs/screenshots/library.png) |
+| ![An advisory page: verdict headline, urgency, plain-English explanation, who's exposed, the data-only fix prompt with a copy button, and the facts table from the feed](docs/screenshots/advisory.png) | ![The library: every advisory from the last 90 days as a ruled index, filterable by layer and severity](docs/screenshots/library.png) |
 
 ## How the agent runs the business
 
@@ -64,7 +66,7 @@ Scheduled four times a day (05:30, 11:30, 17:30, 23:30 Pacific), three Hermes cr
 
 Every run is a commit in [patchline-data](https://github.com/ASV-Labs/patchline-data), and every run record says what was collected, written and rejected, and why. The [run log](https://patchline.asv-labs.com/log) shows them all. Commit times come from the agent's machine, so the log is a public record, not a tamper-proof one.
 
-![The run log: each agent run, scheduled or started by hand, with what it collected, wrote and rejected, whether the site took the update, and every brief email with its recipient count](docs/screenshots/run-log.png)
+![The run log: each agent run with what it collected, wrote and rejected, and a link to its commit](docs/screenshots/run-log.png)
 
 ## Security model
 
