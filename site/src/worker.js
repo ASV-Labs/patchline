@@ -231,7 +231,7 @@ function heroSection(pk, lastRun, idx) {
     <div class="hero-chapter ch-1" data-ch="1">${kf(1, "A developer hunched over a monitor in red light at 2 a.m., hood up, face hidden", true)}<div class="wrap"><div class="hero-copy">
       <p class="ch-label"><i></i><span data-n="01 / ">Exposure</span></p>
       <h1>You shipped with AI. You inherited hundreds of packages.</h1>
-      <p class="hero-body">Next.js, Supabase, Stripe, the AI SDKs, MCP. When one of them gets a security hole, nobody tells you.</p>
+      <p class="hero-body">Next.js, Supabase, Stripe, the AI SDKs, MCP. When one of them gets a security hole, nobody tells you. Patchline does.</p>
       <p class="hero-cue" aria-hidden="true">Scroll ↓</p>
     </div></div></div>
     <div class="hero-chapter ch-2" data-ch="2">${kf(2, "The same developer, hood down, upright in flat gray pre-dawn light, reading the screen", false)}<div class="wrap"><div class="hero-copy">
@@ -248,7 +248,7 @@ function heroSection(pk, lastRun, idx) {
     </div></div></div>
   </div>
 </section>
-<script src="/hero.js?v=3" defer></script>`;
+<script src="/hero.js?v=4" defer></script>`;
 }
 
 function countPackages(idx) {

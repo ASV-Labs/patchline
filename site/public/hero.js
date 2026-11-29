@@ -14,7 +14,7 @@
   var stage = hero.querySelector(".hero-stage");
   var chapters = [].slice.call(hero.querySelectorAll(".hero-chapter"));
   var fill = hero.querySelector(".rail-fill");
-  var set, N, have, order, next, gen = 0;
+  var set, N, have, order, next, gen = 0, parked = false;
   var front = 0, shown = -1, want = 0, busy = false, ticking = false, visible = true;
 
   function url(i) { return "/hero/" + set + "/" + String(i + 1).padStart(3, "0") + ".webp"; }
@@ -29,13 +29,18 @@
     order = [];
     for (var i = 0; i < N; i += 4) order.push(i);
     if (order[order.length - 1] !== N - 1) order.push(N - 1);
+    wave1 = order.length;
     for (var j = 0; j < N; j++) if (order.indexOf(j) < 0) order.push(j);
     for (var c = 0; c < 6; c++) pump(gen);
     return true;
   }
 
+  // Only the first wave (every 4th frame) loads up front; the rest wait until the visitor scrolls, so a
+  // visitor who never scrolls downloads about a quarter of the frames.
+  var wave1 = 0, scrolled = false;
   function pump(g) {
     if (g !== gen || next >= order.length) return;
+    if (!scrolled && next >= wave1) { parked = true; return; }
     var k = order[next++];
     fetch(url(k)).then(function (r) { if (r.ok && g === gen) { have[k] = true; return r.blob(); } }).then(function () {
       if (g === gen && Math.abs(k - want) < 4) schedule();
@@ -119,7 +124,10 @@
   if ("IntersectionObserver" in window) {
     new IntersectionObserver(function (es) { visible = es[0].isIntersecting; if (visible) schedule(); }).observe(hero);
   }
-  window.addEventListener("scroll", schedule, { passive: true });
+  window.addEventListener("scroll", function () {
+    if (!scrolled) { scrolled = true; if (parked) { parked = false; for (var c = 0; c < 6; c++) pump(gen); } }
+    schedule();
+  }, { passive: true });
   window.addEventListener("resize", schedule);
   if (phoneQ.addEventListener) phoneQ.addEventListener("change", function (e) { useSet(e.matches ? "m" : "d"); schedule(); });
   if (reduce.addEventListener) reduce.addEventListener("change", function (e) {

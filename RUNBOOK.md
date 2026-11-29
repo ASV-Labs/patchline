@@ -55,7 +55,7 @@ Do everything as the dedicated user `patchline`.
    > Follow the instructions in the context above exactly. Reply with only the JSON object it asks for, and nothing else.
 
    After creating it, set `PATCHLINE_WRITE_OUTPUT_DIR` in the env file to that job's output dir. Hermes saves each reply at `cron/output/<job_id>/<timestamp>.md` under the profile's Hermes home.
-6. **Watchdog.** In Jarvis's own profile (not `patchline`), create an hourly no-agent job running `agent/bin/patchline-watchdog.sh` and delivering to the Command group. It alerts when patchline-data has had no commit for 7 hours.
+6. **Watchdog.** In Jarvis's own profile (not `patchline`), create an hourly no-agent job running `agent/bin/patchline-watchdog.sh` and delivering to the Command group. It alerts when patchline-data has had no commit for 7 hours, when any main page stops answering 200, and when there's no brief for today after 07:00 Pacific.
 
 ## 2. Verify before leaving it unattended
 
@@ -83,6 +83,11 @@ The D1 database `patchline` (id `41362187-32b2-49c0-a07a-2c4e4f73823e`) already 
 - **Social:** the agent drafts `social/<date>.json` every morning. A person or the social bot posts it.
 - **Email cap:** Resend's free plan allows 100 emails a day. The Worker stops at 90 and tells new signups to use RSS. Upgrading is spend, so it's Charles's call.
 - **Something wrong:** the publish job prints to the Command group, and the watchdog fires after 7 quiet hours. Each run record in `runs/` says what was rejected and why.
+
+## Upgrades
+
+- **Collector v2 (Nov 29, 2026).** The first collect after the upgrade sees advisory files written before source parts existed and rebuilds them from OSV once: about 90 seconds and one larger commit. Written copy and first-seen dates are kept; copy is redone only where the facts it describes changed. Nothing to do by hand.
+- The agent jobs now share a lock at `~/.patchline-work/lock`. A crash leaves the directory behind; it's treated as stale after 45 minutes.
 
 ## Fallbacks
 
