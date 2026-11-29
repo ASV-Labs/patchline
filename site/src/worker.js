@@ -46,7 +46,7 @@ async function route(request, env, ctx, url) {
   const p = url.pathname.replace(/\/+$/, "") || "/";
   const m = request.method;
 
-  if (p === "/internal/publish" && m === "POST") return publishHook(request, env, ctx);
+  if (p === "/internal/publish") return m === "POST" ? publishHook(request, env, ctx) : text(405, "Method not allowed");
   if (p === "/api/stack" && m === "POST") return stackWatchApi(request, env);
   if (p === "/subscribe" && m === "POST") return subscribe(request, env, url);
   if (p === "/confirm") return confirm(request, env, url);
