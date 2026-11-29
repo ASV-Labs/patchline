@@ -359,7 +359,7 @@ function runUrl(r) {
 }
 
 function modelLabel(s) {
-  return { "not-asked": "skipped (nothing to write)", read: "wrote copy", "no-output": "no reply", "rejected-whole-reply": "reply rejected" }[s] || s;
+  return { "not-asked": "skipped (nothing to write)", read: "wrote copy", "no-output": "no reply", "rejected-whole-reply": "reply rejected", "model-error": "model unavailable" }[s] || s;
 }
 
 function fmtDateTime(s) {

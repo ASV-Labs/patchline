@@ -63,8 +63,12 @@ def apply_model_output(data: Path, work: Path, out_file: Path | None, advs: dict
         if not isinstance(items, list):
             raise Reject("items is not a list")
     except Reject as e:
+        text = out_file.read_text(errors="replace")[:400]
         rec["model"]["status"] = "rejected-whole-reply"
         rec["model"]["reason"] = str(e)
+        if not text.strip() or any(k in text.lower() for k in ("error", "unauthorized", "no credentials", "not authenticated", "token", "provider")):
+            rec["model"]["status"] = "model-error"
+            rec["model"]["reason"] = "writer reply was not JSON; looks like a model or sign-in error: " + " ".join(text.split())[:160]
         pending_p.unlink()
         return None
     asked = set(pending.get("ids", []))
@@ -206,7 +210,7 @@ def main() -> int:
     asked_at = parse_ts(json.loads(pending_p.read_text()).get("asked_at")) if pending_p.exists() else None
     out = args.output_file or newest_output(args.output_dir, asked_at)
     social = apply_model_output(args.data, args.work, out, advs, rec, args.writer)
-    rec["writer"] = args.writer if out else None
+    rec["writer"] = args.writer if rec["written"] else None
 
     advs = load_advisories(args.data)
     for f in advs.values():
@@ -264,7 +268,7 @@ def main() -> int:
 
     git(args.data, "add", "-A")
     if git(args.data, "status", "--porcelain"):
-        msg = (f"run {rec['run_id']}: {rec['collect'].get('new', 0)} new, {len(rec['written'])} written by " + (rec.get("writer") or "nobody") + ", "
+        msg = (f"run {rec['run_id']}: {rec['collect'].get('new', 0)} new, {len(rec['written'])} written" + (f" by {rec['writer']}" if rec.get("writer") else "") + ", "
                f"{len(rec['rejected'])} rejected" + (", brief " + date if send_brief else ""))
         git(args.data, "commit", "-q", "-m", msg)
     sha = git(args.data, "rev-parse", "HEAD")
