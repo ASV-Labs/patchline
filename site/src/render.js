@@ -62,7 +62,7 @@ ${noindex ? '<meta name="robots" content="noindex">' : ""}
 <link rel="alternate" type="application/rss+xml" title="Patchline advisories" href="/rss.xml">
 <link rel="preload" href="/fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/styles.css?v=2">
-<script src="/app.js?v=2" defer></script>
+<script src="/app.js?v=3" defer></script>
 ${turnstile}${beacon}
 </head>
 <body>

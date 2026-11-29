@@ -3,12 +3,13 @@
 // name once the agent has published), so cached copies can never be stale or mixed.
 
 import { renderPage, esc, fmtDate, ago, sevLabel, urgencyLabel, layerLabel } from "./render.js";
+import { baseScore, severity as cvssSeverity } from "./cvss.js";
 
 const DATA_REPO = "ASV-Labs/patchline-data";
 const SITE = "https://patchline.asv-labs.com";
 const EMAIL_DAILY_CAP = 90; // Resend free plan: 100/day; keep headroom
 const MAX_STACK_BODY = 32 * 1024;
-const MAX_STACK_PKGS = 300;
+const MAX_STACK_PKGS = 300; // per request; the page sends bigger lockfiles in batches
 const HERO_FRAMES = { d: 96, m: 72 }; // scroll-hero frame counts in public/hero/{d,m}/NNN.webp
 const OSV_BATCH = "https://api.osv.dev/v1/querybatch";
 
@@ -55,6 +56,7 @@ async function route(request, env, ctx, url) {
   if (p === "/api/stripe/webhook") return m === "POST" ? stripeWebhook(request, env, ctx) : text(405, "Method not allowed");
   if (p === "/sponsor/review") return sponsorReview(request, env, url);
   if (p === "/api/stack" && m === "POST") return stackWatchApi(request, env);
+  if (p === "/api/advisories" && m === "POST") return advisoryInfoApi(request, env);
   if (p === "/subscribe" && m === "POST") return subscribe(request, env, url);
   if (p === "/confirm") return confirm(request, env, url);
   if (p === "/unsubscribe") return unsubscribe(request, env, url);
@@ -172,8 +174,8 @@ ${heroSection(pk, lastRun, idx)}
 
 <section class="wrap tool" id="stack-watch" aria-labelledby="sw-h" data-wdi-product-proof="runnable-dom" data-wdi-source-ref="ASV-Labs/patchline site/public/app.js component:stack-watch">
   <div class="tool-head"><p class="eyebrow"><b>01</b> Stack Watch</p><h2 id="sw-h" class="section-h">What hits <em>your</em> app?</h2>
-  <p>Paste a <span class="mono">package-lock.json</span>, <span class="mono">package.json</span> or <span class="mono">requirements.txt</span>. It's parsed in your browser. Only package names and versions are sent, checked live against OSV.dev, and nothing is stored.</p>
-  <p class="fine">Every hit links to a plain-English page with a fix prompt for your coding agent.</p></div>
+  <p>Paste or drop a lockfile: npm, pnpm, yarn, bun, uv, poetry or Pipfile, or a <span class="mono">package.json</span> or <span class="mono">requirements.txt</span>. It's parsed in your browser. Only package names and versions are sent, checked live against OSV.dev. The list isn't saved.</p>
+  <p class="fine">Every hit is rated and ranked. Hits in Patchline's library link to a plain-English page with a fix prompt for your coding agent; older ones link to OSV.dev with their severity and fixed version.</p></div>
   ${stackForm()}
 </section>
 
@@ -281,7 +283,7 @@ function stackForm() {
   return `<form class="stack-form" id="stack-form" action="/stack-watch" method="get" novalidate>
     <label for="stack-input">Your manifest or lockfile</label>
     <textarea id="stack-input" name="manifest" rows="9" spellcheck="false" placeholder='{ "dependencies": { "next": "15.4.0", "@supabase/supabase-js": "2.45.0" } }'></textarea>
-    <div class="form-row"><label class="file">Or choose a file <input type="file" id="stack-file" accept=".json,.txt,.lock,text/plain,application/json"></label>
+    <div class="form-row"><label class="file">Or choose a file <input type="file" id="stack-file" accept=".json,.txt,.lock,.yaml,.yml,.toml,text/plain,application/json"></label>
     <button type="submit" class="primary">Check my stack</button></div>
     <p class="fine">Ranges like <span class="mono">^15.4.0</span> are checked at their lowest version. Paste the lockfile for exact answers. Runs in JavaScript; with it off, use the <a href="/library">library</a>.</p>
   </form>
@@ -395,7 +397,8 @@ async function libraryPage(env, url) {
 
 async function stackPage(env) {
   const body = `<section class="wrap tool" data-wdi-product-proof="runnable-dom" data-wdi-source-ref="ASV-Labs/patchline site/public/app.js component:stack-watch"><div class="tool-head"><p class="kicker">Stack Watch</p><h1 class="display">What affects your app?</h1>
-  <p>Paste a <span class="mono">package-lock.json</span>, <span class="mono">package.json</span> or <span class="mono">requirements.txt</span>. It's parsed in your browser. Only package names and versions are sent, checked against OSV.dev, and not stored unless you subscribe to alerts.</p></div>${stackForm()}</section>`;
+  <p>Paste or drop a lockfile: npm, pnpm, yarn, bun, uv, poetry or Pipfile, or a <span class="mono">package.json</span> or <span class="mono">requirements.txt</span>. It's parsed in your browser. Only package names and versions are sent, checked live against OSV.dev. The list isn't saved.</p>
+  <p class="fine">Every hit is rated and ranked. Hits in Patchline's library link to a plain-English page with a fix prompt for your coding agent; older ones link to OSV.dev with their severity and fixed version. Big lockfiles are checked in batches of 300, direct dependencies first.</p></div>${stackForm()}</section>`;
   return html(200, renderPage({ title: "Stack Watch | Patchline", description: "Paste your package.json or lockfile and see which security advisories affect your app.", path: "/stack-watch", body, env }));
 }
 
@@ -538,7 +541,7 @@ async function stackWatchApi(request, env) {
   if (len > MAX_STACK_BODY) return json(413, { error: "too large" });
   const raw = await request.text();
   if (raw.length > MAX_STACK_BODY) return json(413, { error: "too large" });
-  if (!(await rateOk(env, request, "stack", 30, 3600))) return json(429, { error: "Too many checks from your network. Try again in an hour." });
+  if (!(await rateOk(env, request, "stack", 60, 3600))) return json(429, { error: "Too many checks from your network. Try again in an hour." });
   let body;
   try { body = JSON.parse(raw); } catch (_) { return json(400, { error: "bad JSON" }); }
   const pkgs = Array.isArray(body && body.packages) ? body.packages : null;
@@ -558,14 +561,28 @@ async function stackWatchApi(request, env) {
   }
   if (!clean.length) return json(400, { error: "no valid package names and versions found" });
 
-  // One subrequest: OSV does the exact version matching.
-  const osv = await fetch(OSV_BATCH, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "User-Agent": "patchline/1 (+https://patchline.asv-labs.com)" },
-    body: JSON.stringify({ queries: clean.map((p) => ({ package: { ecosystem: p.ecosystem, name: p.name }, version: p.version })) }),
-  });
-  if (!osv.ok) return json(502, { error: "OSV.dev didn't answer. Try again shortly." });
-  const res = await osv.json();
+  // OSV does the exact version matching. A query with very many matches is paged; follow up to 3 pages.
+  const queries = clean.map((p) => ({ package: { ecosystem: p.ecosystem, name: p.name }, version: p.version }));
+  const res = { results: queries.map(() => ({ vulns: [] })) };
+  let pending = queries.map((_, i) => i);
+  const tokens = {};
+  for (let round = 0; round < 4 && pending.length; round++) {
+    const osv = await fetch(OSV_BATCH, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "User-Agent": "patchline/1 (+https://patchline.asv-labs.com)" },
+      body: JSON.stringify({ queries: pending.map((i) => (tokens[i] ? { ...queries[i], page_token: tokens[i] } : queries[i])) }),
+    });
+    if (!osv.ok) return json(502, { error: "OSV.dev didn't answer. Try again shortly." });
+    const page = await osv.json();
+    const next = [];
+    (page.results || []).forEach((r, k) => {
+      const i = pending[k];
+      res.results[i].vulns.push(...((r && r.vulns) || []));
+      if (r && r.next_page_token) { tokens[i] = r.next_page_token; next.push(i); }
+    });
+    pending = next;
+  }
+  const truncatedPages = pending.length;
   const idx = await index(env);
   const byAlias = new Map();
   for (const a of idx.advisories) byAlias.set(a.id, a);
@@ -574,16 +591,71 @@ async function stackWatchApi(request, env) {
   (res.results || []).forEach((r, i) => {
     const vulns = (r && r.vulns) || [];
     if (!vulns.length) return;
-    const hits = vulns.slice(0, 40).map((v) => {
+    const hits = vulns.slice(0, 100).map((v) => {
       const a = byAlias.get(v.id) || lib.get(v.id);
       return a ? { id: a.id, headline: a.headline, urgency: a.urgency, severity: a.severity, fixed: [...new Set(a.packages.filter((x) => x.name.toLowerCase() === clean[i].name.toLowerCase()).flatMap((x) => x.fixed))], inLibrary: true }
         : { id: v.id, inLibrary: false, url: `https://osv.dev/vulnerability/${encodeURIComponent(v.id)}` };
     });
-    out.push({ ...clean[i], count: vulns.length, hits, more: Math.max(0, vulns.length - 40) });
+    out.push({ ...clean[i], count: vulns.length, hits, more: Math.max(0, vulns.length - 100) });
   });
   const rank = { "patch-now": 0, "this-week": 1, "when-convenient": 2, watch: 3 };
   out.sort((a, b) => Math.min(...a.hits.map((h) => rank[h.urgency] ?? 4)) - Math.min(...b.hits.map((h) => rank[h.urgency] ?? 4)));
-  return json(200, { checked: clean.length, affected: out.length, results: out, data_sha: await currentSha(env) });
+  return json(200, { checked: clean.length, affected: out.length, results: out, pages_not_followed: truncatedPages, data_sha: await currentSha(env) });
+}
+
+// Stack Watch, step 2: severity and fixed versions for hits that aren't in Patchline's library, straight from
+// OSV. Each OSV record is cached at Cloudflare's edge for a day, and one call asks for at most 25.
+const OSV_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{2,63}$/;
+const SAFE_VERSION_RE = /^v?\d[0-9A-Za-z.+!_~-]{0,63}$/; // same rule as agent/common.py safe_version
+const pyName = (n) => n.toLowerCase().replace(/[-_.]+/g, "-");
+
+async function advisoryInfoApi(request, env) {
+  if (!sameOrigin(request)) return json(403, { error: "cross-origin request refused" });
+  const raw = (await request.text()).slice(0, 16 * 1024 + 1);
+  if (raw.length > 16 * 1024) return json(413, { error: "too large" });
+  if (!(await rateOk(env, request, "osvinfo", 240, 3600))) return json(429, { error: "Too many requests from your network. Try again in an hour." });
+  let body;
+  try { body = JSON.parse(raw); } catch (_) { return json(400, { error: "bad JSON" }); }
+  const items = (Array.isArray(body && body.items) ? body.items : []).filter((x) => x && typeof x.id === "string" && OSV_ID_RE.test(x.id)
+    && (x.ecosystem === "npm" || x.ecosystem === "PyPI") && typeof x.name === "string" && NAME_RE[x.ecosystem].test(x.name)).slice(0, 25);
+  if (!items.length) return json(400, { error: "no valid advisory ids" });
+  const results = await Promise.all(items.map(async (it) => {
+    try {
+      const r = await fetch(`https://api.osv.dev/v1/vulns/${encodeURIComponent(it.id)}`, { cf: { cacheTtl: 86400, cacheEverything: true },
+        headers: { "User-Agent": "patchline/1 (+https://patchline.asv-labs.com)" } });
+      if (!r.ok) return { id: it.id, name: it.name, error: r.status === 404 ? "not found" : "unavailable" };
+      return { name: it.name, ...osvInfo(await r.json(), it) };
+    } catch (_) { return { id: it.id, name: it.name, error: "unavailable" }; }
+  }));
+  return json(200, { results });
+}
+
+function osvInfo(v, it) {
+  const label = v.database_specific && typeof v.database_specific.severity === "string" ? v.database_specific.severity.toUpperCase() : null;
+  let sev = label === "MEDIUM" ? "MODERATE" : label, source = label ? "feed" : null, score = null;
+  if (!sev) {
+    for (const s of v.severity || []) {
+      if (!s || typeof s.score !== "string" || !String(s.type || "").startsWith("CVSS")) continue;
+      const sc = baseScore(s.score);
+      if (sc !== null && (score === null || sc > score)) score = sc;
+    }
+    if (score !== null) { sev = cvssSeverity(score); source = "cvss"; }
+  }
+  const same = (n) => (it.ecosystem === "PyPI" ? pyName(n) === pyName(it.name) : n === it.name);
+  const fixed = new Set();
+  let unfixed = false;
+  for (const a of v.affected || []) {
+    const pk = a && a.package;
+    if (!pk || pk.ecosystem !== it.ecosystem || !same(String(pk.name || ""))) continue;
+    let rowFixed = false;
+    for (const rg of a.ranges || []) for (const ev of rg.events || []) {
+      if (typeof ev.fixed === "string" && SAFE_VERSION_RE.test(ev.fixed)) { fixed.add(ev.fixed); rowFixed = true; }
+    }
+    if (!rowFixed) unfixed = true;
+  }
+  const summary = String(v.summary || (v.details || "").split("\n")[0] || "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 160);
+  return { id: String(v.id || it.id).slice(0, 64), summary, severity: sev || "UNKNOWN", severity_source: source, score, fixed: [...fixed].slice(0, 6),
+    some_lines_unfixed: unfixed && fixed.size > 0, published: typeof v.published === "string" ? v.published.slice(0, 10) : null, withdrawn: !!v.withdrawn };
 }
 
 async function aliasMap(env, idx) {
