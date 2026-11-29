@@ -863,8 +863,11 @@ async function sendBrief(env, date, sha) {
   // "failed-partly" is final too: retrying would send the brief twice to the people who got it
   if (prev && ["sent", "partial-cap", "no-subscribers", "failed-partly"].includes(prev.status)) return { status: "already-sent" };
   if (prev && prev.status === "sending" && prev.sent_at && Date.now() - Date.parse(prev.sent_at) < 15 * 60e3) return { status: "in-progress" };
-  if (prev) await env.DB.prepare("UPDATE sends SET status = 'sending', sent_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE date = ? AND status = ?").bind(date, prev.status).run();
-  else {
+  if (prev) {
+    // claim the retry atomically: if another signal got here first, its UPDATE changed the row and ours changes nothing
+    const claim = await env.DB.prepare("UPDATE sends SET status = 'sending', sent_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE date = ? AND status = ? AND COALESCE(sent_at, '') = COALESCE(?, '')").bind(date, prev.status, prev.sent_at).run();
+    if (!claim.meta || !claim.meta.changes) return { status: "in-progress" };
+  } else {
     try { await env.DB.prepare("INSERT INTO sends (date, status, sent_at) VALUES (?, 'sending', strftime('%Y-%m-%dT%H:%M:%fZ','now'))").bind(date).run(); }
     catch (_) { return { status: "in-progress" }; }
   }
