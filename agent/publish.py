@@ -256,9 +256,12 @@ def main() -> int:
     watched = sum(len(n) for eco in wl["layers"].values() for n in eco.values())
     aliases = {}
     for f in advs.values():
-        for a in set(f.get("aliases", [])) | {f.get("osv_id")}:
+        for a in set(f.get("aliases", [])) | set(f.get("parts") or {}) | {f.get("osv_id")}:
             if a and a != f["id"]:
                 aliases[a] = f["id"]
+    for f in load_advisories(args.data, include_retired=True).values():
+        if f.get("moved_to") and f["moved_to"] in advs:
+            aliases.setdefault(f["id"], f["moved_to"])  # old links keep working
     (args.data / "aliases.json").write_text(json.dumps(aliases, sort_keys=True, separators=(",", ":")) + "\n")
     (args.data / "index.json").write_text(json.dumps({"generated_at": now_utc().isoformat(), "count": len(rows), "watched": watched, "advisories": rows},
                                                      ensure_ascii=False, separators=(",", ":")) + "\n")

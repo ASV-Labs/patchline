@@ -334,7 +334,14 @@ async function advisoryPage(env, id) {
   if (!/^[A-Za-z0-9-]{6,64}$/.test(id)) return notFound();
   const f = await dataFile(env, `advisories/${id}.json`);
   if (!f) return notFound();
+  if (f.moved_to && /^[A-Za-z0-9-]{6,64}$/.test(f.moved_to)) return Response.redirect(`${SITE}/a/${encodeURIComponent(f.moved_to)}`, 301);
+  if (f.withdrawn) {
+    return html(410, renderPage({ title: `${f.id} withdrawn | Patchline`, path: `/a/${f.id}`, noindex: true, env, body: `<section class="wrap narrow"><h1 class="display">Withdrawn by the source.</h1>
+    <p>${esc(f.id)} was withdrawn upstream, so it's no longer in the library. <a href="${esc((f.source && f.source.url) || "https://osv.dev")}" rel="noopener">The source record</a> says why.</p></section>` }));
+  }
   const c = f.copy || {};
+  const sevNote = f.severity_source && !String(f.severity_source).startsWith("feed")
+    ? `<p class="fine">The feed gives no severity label for this one. Patchline scored it from the feed's CVSS vector (${esc(f.severity_source.replace(/ \(.*\)$/, ""))}).</p>` : "";
   const writer = c.source === "agent" ? `Written by ${esc(c.writer || "the Patchline agent")}, checked by the validator.` : "Plain copy from feed data only; the agent hasn't written this one yet.";
   const rows = f.affected.map((a) => `<tr><td class="mono">${esc(a.package)}</td><td>${esc(a.ecosystem)}</td><td class="mono">${esc(a.introduced.join(", ") || "0")}</td><td class="mono">${esc(a.fixed.join(", ") || "none yet")}${a.last_affected.length ? `<span class="sub">last affected ${esc(a.last_affected.join(", "))}</span>` : ""}</td></tr>`).join("");
   const body = `<article class="wrap narrow advisory">
@@ -348,7 +355,7 @@ async function advisoryPage(env, id) {
   <p class="fine">Built from the feed data only, never written by a model. Review the change before you ship it.</p>
   <h2 class="section-h">Facts from the feed</h2>
   <table class="facts"><thead><tr><th scope="col">Package</th><th scope="col">Registry</th><th scope="col">Introduced</th><th scope="col">Fixed</th></tr></thead><tbody>${rows}</tbody></table>
-  ${f.cvss ? `<p class="fine mono">CVSS ${esc(f.cvss)}</p>` : ""}
+  ${f.cvss ? `<p class="fine mono">CVSS ${esc(f.cvss)}</p>` : ""}${sevNote}
   <h2 class="section-h">Source summary</h2>
   <blockquote class="source"><p>${esc(f.feed_summary || "")}</p>${f.feed_details ? `<details><summary>Full source text</summary><div class="source-text">${esc(f.feed_details).replace(/\n/g, "<br>")}</div></details>` : ""}</blockquote>
   <p class="fine">Source: <a href="${esc(f.source.url)}" rel="noopener">${esc(f.source.name)}</a>, licensed CC-BY 4.0. ${writer}</p>

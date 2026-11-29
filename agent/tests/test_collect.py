@@ -6,7 +6,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from collect import facts_from  # noqa: E402
+from collect import combine, part_from, unit_id  # noqa: E402
+
+
+def facts_from(v, watch, kev):
+    part = part_from(v, watch)
+    return combine(unit_id(v), {v["id"]: part}, kev) if part else None
 from common import fix_prompt, safe_version  # noqa: E402
 
 WATCH = {("npm", "next"): "framework", ("PyPI", "litellm"): "ai-sdk"}

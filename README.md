@@ -128,7 +128,7 @@ npx --yes wrangler@4.151.0 d1 execute patchline --local --file schema.sql
 npx --yes wrangler@4.151.0 dev                                     # http://127.0.0.1:8787
 
 # a full agent cycle against your local data checkout, without pushing
-python3 agent/collect.py --data ../patchline-data --since-days 3
+python3 agent/collect.py --data ../patchline-data
 python3 agent/prepare_write.py --data ../patchline-data --work /tmp/plwork
 python3 agent/publish.py --data ../patchline-data --work /tmp/plwork --no-push --no-signal
 ```

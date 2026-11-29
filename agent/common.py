@@ -44,11 +44,13 @@ def parse_ts(s: str | None) -> dt.datetime | None:
         return None
 
 
-def load_advisories(data: Path) -> dict[str, dict]:
+def load_advisories(data: Path, include_retired: bool = False) -> dict[str, dict]:
+    """Advisories in the library. Withdrawn ones, and ones re-filed under another id, are left out unless asked for."""
     out = {}
     for p in sorted((data / "advisories").glob("*.json")):
         f = json.loads(p.read_text())
-        out[f["id"]] = f
+        if include_retired or not (f.get("withdrawn") or f.get("moved_to")):
+            out[f["id"]] = f
     return out
 
 
@@ -62,8 +64,8 @@ def urgency_floor(f: dict) -> str:
         return "watch"
     if f.get("kev") or f.get("severity") == "CRITICAL":
         return "patch-now"
-    if f.get("severity") == "HIGH":
-        return "this-week"
+    if f.get("severity") in ("HIGH", "UNKNOWN", None):
+        return "this-week"  # an unrated advisory is never ranked below a rated high one
     return "when-convenient"
 
 
@@ -140,7 +142,7 @@ _TAGS = re.compile(r"<[^>]*>")
 
 def clean_feed_text(s: str, limit: int) -> str:
     s = _TAGS.sub("", _URL.sub("", s or ""))
-    s = re.sub(r"[`*_#>\[\]]", "", s)
+    s = re.sub(r"[`*#>\[\]]", "", s)  # markdown marks; underscores stay (they're in identifiers like client_max_size)
     s = re.sub(r"\s+", " ", s).strip()
     return (s[: limit - 1].rstrip() + "…") if len(s) > limit else s
 
@@ -148,13 +150,15 @@ def clean_feed_text(s: str, limit: int) -> str:
 def template_copy(f: dict) -> dict:
     """Data-only copy used when no model copy exists or model copy was rejected."""
     pkgs = ", ".join(sorted({a["package"] for a in f["affected"]}))
-    sev = f["severity"].lower() if f["severity"] != "UNKNOWN" else "unrated"
+    rated = f["severity"] not in ("UNKNOWN", "NONE", None)
+    sev = f["severity"].lower() if rated else "unrated"
     head = clean_feed_text(f.get("feed_summary") or "", 90) or f"{pkgs}: {sev} advisory"
+    what = f"A {sev}-severity advisory affects {pkgs}." if rated else f"An advisory with no severity rating affects {pkgs}."
     fixes = [f"{p} {v[0]}" + (" (or the patch for your major line)" if len(v) > 1 else "") for _, p, v in fixed_versions(f) if v]
     if fixes:
-        plain = f"A {sev}-severity advisory affects {pkgs}. Fixed in " + "; ".join(fixes) + ". The source summary below has the details."
+        plain = what + " Fixed in " + "; ".join(fixes) + ". The source summary below has the details."
     else:
-        plain = f"A {sev}-severity advisory affects {pkgs}. There is no fixed release yet. The source summary below has the details."
+        plain = what + " There is no fixed release yet. The source summary below has the details."
     eco = sorted({a["ecosystem"] for a in f["affected"]})
     who = f"Projects that install {pkgs} from {'/'.join(eco)} in an affected version range, directly or through another package."
     u, _ = clamp_urgency(f, None)
