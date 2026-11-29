@@ -54,19 +54,22 @@ ${noindex ? '<meta name="robots" content="noindex">' : ""}
 <meta property="og:title" content="${esc(title)}">
 <meta property="og:description" content="${esc(description)}">
 <meta property="og:url" content="${esc(canonical)}">
-<meta name="twitter:card" content="summary">
-<meta name="theme-color" content="#F3EFE6">
+<meta name="twitter:card" content="summary_large_image">
+<meta property="og:image" content="${SITE}/og.jpg">
+<meta name="twitter:image" content="${SITE}/og.jpg">
+<meta name="theme-color" content="#090D14">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="alternate" type="application/rss+xml" title="Patchline advisories" href="/rss.xml">
-<link rel="stylesheet" href="/styles.css?v=1">
-<script src="/app.js?v=1" defer></script>
+<link rel="preload" href="/fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/styles.css?v=2">
+<script src="/app.js?v=2" defer></script>
 ${turnstile}${beacon}
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="top"><div class="wrap top-in">
   <a class="brand" href="/" aria-label="Patchline home"><span class="mark" aria-hidden="true"></span>Patchline</a>
-  <nav aria-label="Main"><a href="/today">Today</a><a href="/library">Library</a><a href="/stack-watch">Stack Watch</a><a href="/log">Run log</a><a href="/about">About</a></nav>
+  <nav aria-label="Main"><a href="/today">Today</a><a href="/library">Library</a><a href="/log" class="hide-sm">Run log</a><a href="/about" class="hide-sm">About</a><a class="nav-cta" href="/stack-watch">Check my stack</a></nav>
 </div></header>
 <main id="main">${body}</main>
 <footer class="foot"><div class="wrap foot-in">

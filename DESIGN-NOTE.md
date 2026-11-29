@@ -1,5 +1,16 @@
 # Patchline design note (mandatory design gate, WDI-010)
 
+## v2, 2026-11-29: night desk + scroll hero
+
+Gate re-run 2026-11-29 for the home page as `software-product` (composition: interactive-demo led by a cinematic cold open; style atlas: AI Product; borrowed moves: Cinematic Cold Open, Technical Documentation Density Transplanted to Marketing, numbered-spine). Per-page notes and scores: `site/gate/`.
+
+- **Hero:** one scroll-scrubbed story in three chapters: 01 Exposure (red, 2 a.m., hood up), 02 Triage (gray, hood down), 03 Defense (blue, 6 a.m., composed). Same person and jacket throughout. Footage is generated (Comfy Cloud: Nano Banana 2.1 keyframes, Kling v3 first/last-frame transitions) and shows no product UI: the monitor is out-of-focus bokeh. Concept agreed with Gemini 4 Neon and Charles on 2026-11-29 (literal colored caps rejected: reads as Red Hat or a political hat, and color-morphing caps flicker). Brief: project doc `build/patchline-hero-brief.md`.
+- **Delivery:** `public/hero/d` (96 frames, 1600px, about 2.3 MB) and `public/hero/m` (72 frames, 720x1290), drawn to one canvas in a 340vh sticky section; first frame is a WebP poster; two-wave loading; LRU of 12 decoded bitmaps; DPR capped at 1.5. `hero-boot.js` sets the mode before paint; `hero.js` scrubs. Reduced motion or no JS: three static chapters with their keyframe stills (`public/hero/kf`).
+- **Chrome:** navy `#090D14` surface, text `#E7ECF3` (16.6:1), blue `#2563EB` fills / `#5B9BFF` links for actions, red `#C81E1E` / `#FF6B6E` only for Patch now urgency and chapter 01. Type: Archivo (variable, condensed for display) and JetBrains Mono, self-hosted (OFL, licences in `public/fonts`); CSP adds `font-src 'self'`.
+- Everything below the hero is the same live data as v1: Stack Watch (the operating proof), today's lead and hardening check, the ruled index, the numbered spine with the last run, the signup.
+
+## v1, 2026-11-28 (superseded look; structure and evidence rules still apply)
+
 Gate run: 2026-11-28, `web-design-intelligence/00_Design_Gate` (design-gate.json v3), `web-design-memory` START_HERE. Verified after build with `design_gate.py verify`.
 
 ```text
