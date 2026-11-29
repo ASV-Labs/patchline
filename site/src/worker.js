@@ -246,7 +246,7 @@ function heroSection(pk, lastRun, idx) {
     </div></div></div>
   </div>
 </section>
-<script src="/hero.js?v=2" defer></script>`;
+<script src="/hero.js?v=3" defer></script>`;
 }
 
 function countPackages(idx) {

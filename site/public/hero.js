@@ -11,33 +11,39 @@
   if (reduce.matches || bufs.length !== 2 || !window.fetch || !("decode" in bufs[0])) { root.classList.remove("scrub"); return; }
 
   var phoneQ = window.matchMedia("(max-width: 760px) and (orientation: portrait)");
-  var set = phoneQ.matches ? "m" : "d";
-  var N = parseInt(hero.getAttribute("data-frames-" + set), 10) || 0;
-  if (!N) { root.classList.remove("scrub"); return; }
-  root.classList.add("scrub"); // hero-boot.js normally set this already, before first paint
-
   var stage = hero.querySelector(".hero-stage");
   var chapters = [].slice.call(hero.querySelectorAll(".hero-chapter"));
   var fill = hero.querySelector(".rail-fill");
-  var have = new Array(N);  // frame is in the HTTP cache
+  var set, N, have, order, next, gen = 0;
   var front = 0, shown = -1, want = 0, busy = false, ticking = false, visible = true;
 
   function url(i) { return "/hero/" + set + "/" + String(i + 1).padStart(3, "0") + ".webp"; }
 
-  // Wave 1: every 4th frame (scrubbable fast). Wave 2: the rest. Six requests in flight.
-  var order = [];
-  for (var i = 0; i < N; i += 4) order.push(i);
-  if (order[order.length - 1] !== N - 1) order.push(N - 1);
-  for (var j = 0; j < N; j++) if (order.indexOf(j) < 0) order.push(j);
-  var next = 0;
-  function pump() {
-    if (next >= order.length) return;
-    var k = order[next++];
-    fetch(url(k)).then(function (r) { if (r.ok) { have[k] = true; return r.blob(); } }).then(function () {
-      if (Math.abs(k - want) < 4) schedule();
-    }).catch(function () {}).then(pump);
+  // Pick the frame set for the current orientation. Rotating a phone swaps sets in place; it never
+  // reloads the page, so anything typed into Stack Watch below survives.
+  function useSet(s) {
+    var n = parseInt(hero.getAttribute("data-frames-" + s), 10) || 0;
+    if (!n) return false;
+    set = s; N = n; have = new Array(N); shown = -1; next = 0; gen++;
+    // Wave 1: every 4th frame (scrubbable fast). Wave 2: the rest. Six requests in flight.
+    order = [];
+    for (var i = 0; i < N; i += 4) order.push(i);
+    if (order[order.length - 1] !== N - 1) order.push(N - 1);
+    for (var j = 0; j < N; j++) if (order.indexOf(j) < 0) order.push(j);
+    for (var c = 0; c < 6; c++) pump(gen);
+    return true;
   }
-  for (var c = 0; c < 6; c++) pump();
+
+  function pump(g) {
+    if (g !== gen || next >= order.length) return;
+    var k = order[next++];
+    fetch(url(k)).then(function (r) { if (r.ok && g === gen) { have[k] = true; return r.blob(); } }).then(function () {
+      if (g === gen && Math.abs(k - want) < 4) schedule();
+    }).catch(function () {}).then(function () { pump(g); });
+  }
+
+  if (!useSet(phoneQ.matches ? "m" : "d")) { root.classList.remove("scrub"); return; }
+  root.classList.add("scrub"); // hero-boot.js normally set this already, before first paint
 
   function nearest(i) {
     if (have[i]) return i;
@@ -51,9 +57,10 @@
   function show(i) {
     if (busy || i === shown) return;
     busy = true;
-    var back = bufs[1 - front];
+    var back = bufs[1 - front], g = gen;
     back.src = url(i);
     back.decode().then(function () {
+      if (g !== gen) return; // the frame set changed while this frame decoded
       back.classList.add("front"); bufs[front].classList.remove("front");
       front = 1 - front; shown = i;
     }).catch(function () {}).then(function () {
@@ -114,7 +121,7 @@
   }
   window.addEventListener("scroll", schedule, { passive: true });
   window.addEventListener("resize", schedule);
-  if (phoneQ.addEventListener) phoneQ.addEventListener("change", function () { location.reload(); });
+  if (phoneQ.addEventListener) phoneQ.addEventListener("change", function (e) { useSet(e.matches ? "m" : "d"); schedule(); });
   if (reduce.addEventListener) reduce.addEventListener("change", function (e) {
     if (!e.matches) return;
     root.classList.remove("scrub");
