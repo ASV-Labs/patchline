@@ -162,3 +162,11 @@ class AuditFindings(unittest.TestCase):
                    "Affects the next 15.5 line before the fix.", "next 15.5.x releases before the fix are exposed.",
                    "e.g. next apps behind a CDN."]:
             validate_item(item(plain=ok), g)
+
+    def test_package_names_containing_http(self):
+        for pkg in ("aiohttp", "httpx", "h11", "node-fetch"):
+            g = dict(F, affected=[dict(F["affected"][0], package=pkg)])
+            validate_item(item(headline=f"{pkg}: crafted input can crash the server", plain=f"A {pkg} server can be crashed."), g)
+        for bad in ["see http://x", "at https:x", "ftp:files", "www.example"]:
+            with self.assertRaises(Reject, msg=bad):
+                validate_item(item(plain=GOOD["plain"] + " " + bad), F)

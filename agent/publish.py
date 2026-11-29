@@ -100,7 +100,8 @@ def apply_model_output(data: Path, work: Path, out_file: Path | None, advs: dict
     att_p = data / "state" / "write_attempts.json"
     attempts = json.loads(att_p.read_text()) if att_p.exists() else {}
     for r in rec["rejected"]:
-        if r["id"] in asked:
+        # only the validator's rejections count; a reply that skipped an item isn't that advisory's fault
+        if r["id"] in asked and r.get("reason") not in ("no copy returned", "not asked for, or duplicate"):
             attempts[r["id"]] = attempts.get(r["id"], 0) + 1
     for iid in rec["written"]:
         attempts.pop(iid, None)

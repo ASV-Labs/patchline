@@ -15,7 +15,7 @@ from common import URGENCY, clamp_urgency
 LIMITS = {"headline": 90, "plain": 600, "who": 240}
 SOCIAL_LIMIT = 230  # the site link is appended by the script
 
-_URL = re.compile(r"(https?:|ftp:|//|www\.|\]\(|\bmailto:)", re.I)
+_URL = re.compile(r"(\bhttps?:|\bftp:|//|\bwww\.|\]\(|\bmailto:)", re.I)  # \b: "aiohttp: ..." is a package name, not a link
 # Anything shaped like a domain: name.tld where the tld is any two-letter country code or a common generic one.
 # Package names from the advisory, and tech names ending in .js (Next.js, Node.js), are allowed.
 _DOMAIN = re.compile(
