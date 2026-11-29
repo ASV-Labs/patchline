@@ -161,6 +161,22 @@ def git(data: Path, *args: str, check: bool = True) -> str:
     return r.stdout.strip()
 
 
+def push(data: Path) -> None:
+    """Push the run commit. If origin moved (a person committed to patchline-data), rebase onto it
+    and try again, instead of failing every run until someone resolves it by hand."""
+    for attempt in range(3):
+        r = subprocess.run(["git", "-C", str(data), "push", "-q", "origin", "HEAD:main"], capture_output=True, text=True)
+        if r.returncode == 0:
+            return
+        git(data, "fetch", "-q", "origin")
+        rb = subprocess.run(["git", "-C", str(data), "rebase", "-q", "origin/main"], capture_output=True, text=True,
+                            env=dict(os.environ, GIT_COMMITTER_NAME=AGENT_NAME, GIT_COMMITTER_EMAIL=AGENT_EMAIL))
+        if rb.returncode != 0:
+            subprocess.run(["git", "-C", str(data), "rebase", "--abort"], capture_output=True)
+            raise RuntimeError("push rejected and the run commit conflicts with origin/main; resolve by hand: " + rb.stderr.strip()[:200])
+    raise RuntimeError("push failed 3 times: " + r.stderr.strip()[:200])
+
+
 def signal_worker(url: str, key: bytes, payload: dict) -> tuple[int, str]:
     body = json.dumps(payload, separators=(",", ":")).encode()
     ts = str(int(time.time()))
@@ -190,6 +206,8 @@ def main() -> int:
     ap.add_argument("--force-brief", action="store_true", help="build today's brief even outside the morning window")
     ap.add_argument("--run-label", default="scheduled")
     ap.add_argument("--writer", default="patchline-agent (Hermes)", help="who wrote the copy in this reply; shown on the site")
+    ap.add_argument("--wait-for-reply", type=int, default=0, metavar="SECONDS",
+                    help="if copy was asked for and no reply exists yet, wait up to this long for it (slow model runs)")
     args = ap.parse_args()
 
     started = now_utc()
@@ -209,6 +227,14 @@ def main() -> int:
     pending_p = args.work / "pending.json"
     asked_at = parse_ts(json.loads(pending_p.read_text()).get("asked_at")) if pending_p.exists() else None
     out = args.output_file or newest_output(args.output_dir, asked_at)
+    if out is None and not args.output_file and pending_p.exists() and args.wait_for_reply > 0:
+        asked_ids = json.loads(pending_p.read_text()).get("ids") or []
+        deadline = time.time() + args.wait_for_reply
+        while asked_ids and out is None and time.time() < deadline:
+            time.sleep(20)
+            out = newest_output(args.output_dir, asked_at)
+        if out is not None:
+            rec["notes"].append({"id": "run", "notes": [f"waited {int(args.wait_for_reply - (deadline - time.time()))}s for the writer's reply"]})
     social = apply_model_output(args.data, args.work, out, advs, rec, args.writer)
     rec["writer"] = args.writer if rec["written"] else None
 
@@ -274,7 +300,9 @@ def main() -> int:
     sha = git(args.data, "rev-parse", "HEAD")
     result = {"run_id": rec["run_id"], "sha": sha, "written": len(rec["written"]), "rejected": len(rec["rejected"])}
     if not args.no_push:
-        git(args.data, "push", "-q", "origin", "HEAD:main")
+        push(args.data)
+        sha = git(args.data, "rev-parse", "HEAD")
+        result["sha"] = sha
         result["pushed"] = True
     if not args.no_signal and not args.no_push:
         key = args.key_file.read_text().strip().encode() if args.key_file.exists() else b""
