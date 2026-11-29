@@ -1,0 +1,13 @@
+{
+  // patchline.asv-labs.com. Deployed by ASV-Labs/site-deploy (profile "patchline"), never by hand.
+  "name": "patchline",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-10-15",
+  "assets": { "directory": "./public", "binding": "ASSETS" },
+  "routes": [{ "pattern": "patchline.asv-labs.com", "custom_domain": true }],
+  "workers_dev": false,
+  "d1_databases": [{ "binding": "DB", "database_name": "patchline", "database_id": "41362187-32b2-49c0-a07a-2c4e4f73823e" }],
+  "observability": { "enabled": true }
+  // Secrets (set by Keymaster, never in this file): RESEND_API_KEY, PUBLISH_SIGNING_KEY, TURNSTILE_SECRET
+  // Non-secret config lives in D1 meta as cfg:EMAIL_FROM, cfg:POSTAL_ADDRESS, cfg:SPONSOR_PAYMENT_LINK, cfg:TURNSTILE_SITEKEY
+}

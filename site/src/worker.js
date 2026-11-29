@@ -1,0 +1,770 @@
+// Patchline: Cloudflare Worker. Server-rendered pages, Stack Watch API, signup, signed publish hook.
+// Content is read from the public ASV-Labs/patchline-data repo at an exact commit SHA (never a branch
+// name once the agent has published), so cached copies can never be stale or mixed.
+
+import { renderPage, esc, fmtDate, ago, sevLabel, urgencyLabel, layerLabel } from "./render.js";
+
+const DATA_REPO = "ASV-Labs/patchline-data";
+const SITE = "https://patchline.asv-labs.com";
+const EMAIL_DAILY_CAP = 90; // Resend free plan: 100/day; keep headroom
+const MAX_STACK_BODY = 32 * 1024;
+const MAX_STACK_PKGS = 300;
+const OSV_BATCH = "https://api.osv.dev/v1/querybatch";
+
+const CFG_KEYS = ["EMAIL_FROM", "POSTAL_ADDRESS", "SPONSOR_PAYMENT_LINK", "TURNSTILE_SITEKEY", "CF_BEACON_TOKEN"];
+
+// Non-secret settings can live in D1 (meta key "cfg:NAME") so they change without a redeploy.
+// Secrets (RESEND_API_KEY, PUBLISH_SIGNING_KEY, TURNSTILE_SECRET) only ever come from Worker secrets.
+async function withConfig(env) {
+  const out = Object.create(env);
+  try {
+    const rows = (await env.DB.prepare("SELECT key, value FROM meta WHERE key LIKE 'cfg:%'").all()).results || [];
+    for (const r of rows) {
+      const k = r.key.slice(4);
+      if (CFG_KEYS.includes(k) && !env[k]) out[k] = r.value;
+    }
+  } catch (_) {}
+  return out;
+}
+
+export default {
+  async fetch(request, rawEnv, ctx) {
+    const url = new URL(request.url);
+    const env = await withConfig(rawEnv);
+    try {
+      const res = await route(request, env, ctx, url);
+      return withHeaders(res, url);
+    } catch (err) {
+      console.error("unhandled", url.pathname, String(err && err.stack || err).slice(0, 500));
+      return withHeaders(html(500, renderPage({ title: "Something broke", body: `<section class="wrap narrow"><h1 class="display">Something broke on our side.</h1><p>The error is logged. Try again in a minute, or read the <a href="https://github.com/${DATA_REPO}">raw data</a> meanwhile.</p></section>` })), url);
+    }
+  },
+};
+
+// ---------------------------------------------------------------- routing
+async function route(request, env, ctx, url) {
+  const p = url.pathname.replace(/\/+$/, "") || "/";
+  const m = request.method;
+
+  if (p === "/internal/publish" && m === "POST") return publishHook(request, env, ctx);
+  if (p === "/api/stack" && m === "POST") return stackWatchApi(request, env);
+  if (p === "/subscribe" && m === "POST") return subscribe(request, env, url);
+  if (p === "/confirm") return confirm(request, env, url);
+  if (p === "/unsubscribe") return unsubscribe(request, env, url);
+  if (m !== "GET" && m !== "HEAD") return text(405, "Method not allowed");
+
+  if (p === "/") return home(env, url);
+  if (p === "/today") return briefPage(env, null);
+  if (p.startsWith("/brief/")) return briefPage(env, p.slice(7));
+  if (p.startsWith("/a/")) return advisoryPage(env, decodeURIComponent(p.slice(3)));
+  if (p === "/library") return libraryPage(env, url);
+  if (p === "/stack-watch") return stackPage(env);
+  if (p === "/log") return logPage(env);
+  if (p === "/sponsor") return sponsorPage(env);
+  if (p === "/about") return aboutPage(env);
+  if (p === "/privacy") return privacyPage(env);
+  if (p === "/terms") return termsPage(env);
+  if (p === "/rss.xml") return rss(env);
+  if (p === "/sitemap.xml") return sitemap(env);
+  if (p === "/robots.txt") return text(200, `User-agent: *\nAllow: /\nDisallow: /internal/\nDisallow: /confirm\nDisallow: /unsubscribe\nSitemap: ${SITE}/sitemap.xml\n`);
+  if (p === "/llms.txt") return llms(env);
+  if (p === "/healthz") return json(200, { ok: true, sha: await currentSha(env) });
+  return notFound();
+}
+
+// ---------------------------------------------------------------- data access
+async function currentSha(env) {
+  try {
+    const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'data_sha'").first();
+    if (row && /^[0-9a-f]{40}$/.test(row.value)) return row.value;
+  } catch (_) { /* table missing before migration */ }
+  return env.DATA_SHA || "main";
+}
+
+async function dataFile(env, path, sha) {
+  sha = sha || (await currentSha(env));
+  const base = env.DATA_BASE || `https://raw.githubusercontent.com/${DATA_REPO}`;
+  const u = `${base}/${sha}/${path}`;
+  const immutable = /^[0-9a-f]{40}$/.test(sha);
+  const cache = caches.default;
+  const key = new Request(u);
+  let res = await cache.match(key);
+  if (!res) {
+    res = await fetch(u, { cf: { cacheTtl: immutable ? 86400 : 60 } });
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`data fetch ${res.status} ${path}`);
+    res = new Response(res.body, res);
+    res.headers.set("Cache-Control", immutable ? "public, max-age=86400" : "public, max-age=60");
+    await cache.put(key, res.clone());
+  }
+  return res.json();
+}
+
+async function index(env) { return (await dataFile(env, "index.json")) || { advisories: [], count: 0 }; }
+async function runs(env) { return (await dataFile(env, "runs/index.json")) || { runs: [] }; }
+async function hardening(env) { return (await dataFile(env, "hardening.json")) || []; }
+async function sponsors(env) { return (await dataFile(env, "sponsors.json")) || []; }
+async function briefDates(env) { return ((await dataFile(env, "briefs/index.json")) || { dates: [] }).dates; }
+
+function activeSponsor(list, date) {
+  return (list || []).find((s) => s.approved && s.start <= date && date <= s.end) || null;
+}
+
+function ptDate(d = new Date()) {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "America/Los_Angeles", year: "numeric", month: "2-digit", day: "2-digit" }).format(d);
+}
+
+async function lastPublish(env) {
+  try {
+    return await env.DB.prepare("SELECT sha, run_id, received_at FROM publishes ORDER BY id DESC LIMIT 1").first();
+  } catch (_) { return null; }
+}
+
+async function subscriberCount(env) {
+  try {
+    const r = await env.DB.prepare("SELECT COUNT(*) AS n FROM subscribers WHERE status = 'active'").first();
+    return r ? r.n : 0;
+  } catch (_) { return 0; }
+}
+
+// ---------------------------------------------------------------- pages
+async function home(env, url) {
+  const [idx, rs, checks, dates, last, subs] = await Promise.all([index(env), runs(env), hardening(env), briefDates(env), lastPublish(env), subscriberCount(env)]);
+  const latestDate = dates[0];
+  const brief = latestDate ? await dataFile(env, `briefs/${latestDate}.json`) : null;
+  const byId = Object.fromEntries(idx.advisories.map((a) => [a.id, a]));
+  const top = brief && brief.top ? byId[brief.top] : idx.advisories[0];
+  const check = brief ? checks.find((c) => c.id === brief.hardening) : checks[0];
+  const lastRun = rs.runs[0];
+  const week = idx.advisories.filter((a) => Date.now() - Date.parse(a.published) < 7 * 864e5).length;
+  const month = idx.advisories.filter((a) => Date.now() - Date.parse(a.published) < 30 * 864e5).length;
+  const recent = idx.advisories.slice(0, 14);
+  const subscribed = url.searchParams.get("s");
+
+  const body = `
+<section class="masthead wrap">
+  <p class="dateline"><span><a href="/today">${esc(fmtDate(latestDate || ptDate()))}</a></span><span><a href="/today">Edition ${esc(String(dates.length || 1))}</a></span><span>${lastRun ? `Agent last ran <a href="/log">${esc(ago(lastRun.finished))}</a>` : "Agent not yet scheduled"}</span></p>
+  <h1 class="display">The security desk for apps built with AI.</h1>
+  <p class="lede">One AI agent watches <a href="https://github.com/ASV-Labs/patchline-data">${esc(String(countPackages(idx)))} packages</a> the vibe-coding stack ships: Next.js, Supabase, Stripe, the AI SDKs, MCP and more. It explains every new advisory in plain English and hands you the exact fix prompt for your coding agent.</p>
+</section>
+
+<section class="wrap lead-grid" aria-labelledby="lead-h">
+  <article class="lead">
+    <p class="kicker" id="lead-h">${brief && !brief.quiet ? "Today's lead" : "Most serious this fortnight"}</p>
+    ${top ? `<h2 class="headline"><a href="/a/${encodeURIComponent(top.id)}">${esc(top.headline)}</a></h2>
+    <p class="meta">${urgencyBadge(top.urgency)} <span>${esc(sevLabel(top.severity))}</span> <span class="mono">${esc(pkgLine(top))}</span> <span>${esc(fmtDate(top.published))}</span></p>` : `<p>No advisories yet.</p>`}
+    <p class="honesty"><strong>${week === 0 ? "Quiet week." : `${week} new this week.`}</strong> ${week === 0 ? "No new advisories hit the watched packages in the last 7 days. That's normal; most days are quiet. " : ""}${month} in the last 30 days, ${idx.count} in the library. <a href="https://github.com/${DATA_REPO}">Every record is public.</a></p>
+  </article>
+  ${check ? `<aside class="check" aria-labelledby="check-h">
+    <p class="kicker" id="check-h">Today's hardening check</p>
+    <h3>${esc(check.title)}</h3>
+    <p>${esc(check.why)}</p>
+    <details><summary>Prompt for your coding agent</summary><pre class="prompt" id="check-prompt">${esc(check.prompt)}</pre><button class="copy" data-copy="check-prompt" type="button">Copy prompt</button></details>
+  </aside>` : ""}
+</section>
+
+<section class="wrap tool" id="stack-watch" aria-labelledby="sw-h" data-wdi-product-proof="runnable-dom" data-wdi-source-ref="ASV-Labs/patchline site/public/app.js component:stack-watch">
+  <div class="tool-head"><p class="kicker">Stack Watch</p><h2 id="sw-h" class="section-h">What affects <em>your</em> app?</h2>
+  <p>Paste a <span class="mono">package-lock.json</span>, <span class="mono">package.json</span> or <span class="mono">requirements.txt</span>. It's parsed in your browser; only package names and versions are sent, checked against OSV.dev, and not stored.</p></div>
+  ${stackForm()}
+</section>
+
+<section class="wrap" aria-labelledby="recent-h">
+  <div class="row-head"><h2 id="recent-h" class="section-h">Latest advisories</h2><a class="more" href="/library">Full library (${idx.count}) →</a></div>
+  ${advisoryTable(recent)}
+</section>
+
+<section class="wrap spine-wrap" aria-labelledby="how-h">
+  <h2 id="how-h" class="section-h">How the agent runs the desk</h2>
+  <ol class="spine">
+    <li><span class="n">01</span><div><h3>Collect</h3><p>Four times a day a script pulls the OSV.dev feed, which carries the GitHub Advisory Database, for ${esc(String(countPackages(idx)))} watched packages, and flags anything on CISA's known-exploited list. No model involved.</p></div></li>
+    <li><span class="n">02</span><div><h3>Write</h3><p>A Hermes agent with no tools reads each new advisory as data and writes a headline, a plain-English explanation and who's exposed. It never writes versions, links or fixes.</p></div></li>
+    <li><span class="n">03</span><div><h3>Check</h3><p>A validator rejects links, code, commands, invented version numbers and urgency below what the data says. Rejected copy falls back to the facts alone, and the run log says why.</p></div></li>
+    <li><span class="n">04</span><div><h3>Publish</h3><p>Each run is a public commit. At 6 a.m. Pacific the brief goes out by email. ${lastRun ? `Last run: <a href="/log">${esc(ago(lastRun.finished))}</a>, ${esc(String(lastRun.written))} written, ${esc(String(lastRun.rejected))} rejected.` : ""}</p></div></li>
+  </ol>
+</section>
+
+<section class="wrap subscribe" id="subscribe" aria-labelledby="sub-h">
+  <div><h2 id="sub-h" class="section-h">The 6 a.m. brief</h2><p>One short email a day: anything new that hits the stack, the most serious open item, and one hardening check. Quiet days say so. Unsubscribe in one click.</p></div>
+  ${subscribeForm(env, subscribed)}
+</section>`;
+  return html(200, renderPage({ title: "Patchline: the security desk for apps built with AI", description: "Plain-English security advisories for the vibe-coding stack, a fix prompt for your coding agent, and a 6 a.m. brief. Run by one AI agent.", path: "/", body, env }));
+}
+
+function countPackages(idx) {
+  return idx.watched || 255;
+}
+
+function pkgLine(a) {
+  const p = a.packages[0];
+  const fixed = [...new Set(a.packages.flatMap((x) => x.fixed))];
+  return `${p.name}${a.packages.length > 1 && a.packages.some((x) => x.name !== p.name) ? " +" : ""} ${fixed.length ? "fixed " + fixed.join(", ") : "no fix yet"}`;
+}
+
+function urgencyBadge(u) {
+  return `<span class="urg urg-${esc(u)}">${esc(urgencyLabel(u))}</span>`;
+}
+
+function advisoryTable(rows) {
+  if (!rows.length) return `<p class="honesty">Nothing matches.</p>`;
+  return `<table class="index">
+  <thead><tr><th scope="col">#</th><th scope="col">Advisory</th><th scope="col">Package</th><th scope="col">Fixed in</th><th scope="col">Urgency</th><th scope="col">Published</th></tr></thead>
+  <tbody>${rows.map((a, i) => `<tr>
+    <td class="num mono">${String(i + 1).padStart(2, "0")}</td>
+    <td data-label="Advisory"><a href="/a/${encodeURIComponent(a.id)}">${esc(a.headline)}</a><span class="sub mono">${esc(a.id)} · ${esc(sevLabel(a.severity))}${a.kev ? " · known exploited" : ""}</span></td>
+    <td data-label="Package" class="mono">${esc([...new Set(a.packages.map((p) => p.name))].join(", "))}<span class="sub">${esc(layerLabel(a.packages[0].layer))}</span></td>
+    <td data-label="Fixed in" class="mono">${esc([...new Set(a.packages.flatMap((p) => p.fixed))].join(", ") || "no fix yet")}</td>
+    <td data-label="Urgency">${urgencyBadge(a.urgency)}</td>
+    <td data-label="Published" class="mono">${esc((a.published || "").slice(0, 10))}</td>
+  </tr>`).join("")}</tbody></table>`;
+}
+
+function stackForm() {
+  return `<form class="stack-form" id="stack-form" action="/stack-watch" method="get" novalidate>
+    <label for="stack-input">Your manifest or lockfile</label>
+    <textarea id="stack-input" name="manifest" rows="9" spellcheck="false" placeholder='{ "dependencies": { "next": "15.4.0", "@supabase/supabase-js": "2.45.0" } }'></textarea>
+    <div class="form-row"><label class="file">Or choose a file <input type="file" id="stack-file" accept=".json,.txt,.lock,text/plain,application/json"></label>
+    <button type="submit" class="primary">Check my stack</button></div>
+    <p class="fine">Ranges like <span class="mono">^15.4.0</span> are checked at their lowest version. Paste the lockfile for exact answers. Runs in JavaScript; with it off, use the <a href="/library">library</a>.</p>
+  </form>
+  <div id="stack-result" class="stack-result" aria-live="polite"></div>
+  <noscript><p class="note">Stack Watch runs in your browser and needs JavaScript. Without it, search the <a href="/library">library</a> by package name.</p></noscript>`;
+}
+
+function subscribeForm(env, state) {
+  const msg = state === "check" ? `<p class="note ok" role="status">Check your inbox for a confirmation link.</p>`
+    : state === "confirmed" ? `<p class="note ok" role="status">You're subscribed. The next brief arrives at 6 a.m. Pacific.</p>`
+    : state === "cap" ? `<p class="note warn" role="status">Today's confirmation emails are used up (we're on a free email plan). Try again tomorrow, or follow the <a href="/rss.xml">RSS feed</a>.</p>`
+    : state === "bad" ? `<p class="note warn" role="status">That email address doesn't look right.</p>`
+    : state === "slow" ? `<p class="note warn" role="status">Too many attempts. Try again in an hour.</p>` : "";
+  const ts = env && env.TURNSTILE_SITEKEY ? `<div class="cf-turnstile" data-sitekey="${esc(env.TURNSTILE_SITEKEY)}"></div>` : "";
+  return `<form class="sub-form" method="post" action="/subscribe">
+    <label for="email">Email</label>
+    <div class="form-row"><input id="email" name="email" type="email" autocomplete="email" required maxlength="254"><button class="primary" type="submit">Get the brief</button></div>
+    <input type="text" name="website" class="hp" tabindex="-1" autocomplete="off" aria-hidden="true">
+    ${ts}${msg}
+    <p class="fine">Double opt-in. We store your email and, if you save one, your package list. Nothing else. <a href="/privacy">Privacy</a>.</p>
+  </form>`;
+}
+
+async function briefPage(env, date) {
+  const dates = await briefDates(env);
+  date = date || dates[0];
+  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return notFound();
+  const brief = await dataFile(env, `briefs/${date}.json`);
+  if (!brief) return notFound();
+  const [idx, checks, sp] = await Promise.all([index(env), hardening(env), sponsors(env)]);
+  const byId = Object.fromEntries(idx.advisories.map((a) => [a.id, a]));
+  const check = checks.find((c) => c.id === brief.hardening);
+  const top = brief.top ? byId[brief.top] : null;
+  const sponsor = activeSponsor(sp, date);
+  const i = dates.indexOf(date);
+  const body = `<section class="wrap narrow brief">
+  <p class="dateline"><span>Brief</span><span>${esc(fmtDate(date))}</span><span>${brief.counts.library} in library</span></p>
+  <h1 class="display">${brief.quiet ? "Nothing new in the last 24 hours." : `${brief.new.length} new advisor${brief.new.length === 1 ? "y" : "ies"} for the stack.`}</h1>
+  ${brief.quiet ? `<p class="honesty">No new advisories hit the watched packages since yesterday's brief. Quiet days are normal. Below: the most serious open item and today's check.</p>` : ""}
+  ${brief.new.length ? `<h2 class="section-h">New</h2>${advisoryTable(brief.new.map((id) => byId[id]).filter(Boolean))}` : ""}
+  ${top ? `<h2 class="section-h">Most serious this fortnight</h2><p class="headline"><a href="/a/${encodeURIComponent(top.id)}">${esc(top.headline)}</a></p><p class="meta">${urgencyBadge(top.urgency)} <span class="mono">${esc(pkgLine(top))}</span></p>` : ""}
+  ${check ? `<h2 class="section-h">Hardening check: ${esc(check.title)}</h2><p>${esc(check.why)}</p><pre class="prompt" id="bp">${esc(check.prompt)}</pre><button class="copy" data-copy="bp" type="button">Copy prompt</button>` : ""}
+  ${sponsor ? `<p class="sponsor">Sponsor: <a href="${esc(sponsor.url)}" rel="sponsored noopener">${esc(sponsor.name)}</a>, ${esc(sponsor.line)}</p>` : ""}
+  <nav class="pager">${dates[i + 1] ? `<a href="/brief/${dates[i + 1]}">← ${esc(fmtDate(dates[i + 1]))}</a>` : "<span></span>"}${i > 0 ? `<a href="/brief/${dates[i - 1]}">${esc(fmtDate(dates[i - 1]))} →</a>` : ""}</nav>
+  </section>`;
+  return html(200, renderPage({ title: `Patchline brief, ${fmtDate(date)}`, description: brief.quiet ? "Quiet day on the vibe-coding stack, plus today's hardening check." : `${brief.new.length} new advisories for the vibe-coding stack.`, path: `/brief/${date}`, body, env }));
+}
+
+async function advisoryPage(env, id) {
+  if (!/^[A-Za-z0-9-]{6,64}$/.test(id)) return notFound();
+  const f = await dataFile(env, `advisories/${id}.json`);
+  if (!f) return notFound();
+  const c = f.copy || {};
+  const writer = c.source === "agent" ? `Written by ${esc(c.writer || "the Patchline agent")}, checked by the validator.` : "Plain copy from feed data only; the agent hasn't written this one yet.";
+  const rows = f.affected.map((a) => `<tr><td class="mono">${esc(a.package)}</td><td>${esc(a.ecosystem)}</td><td class="mono">${esc(a.introduced.join(", ") || "0")}</td><td class="mono">${esc(a.fixed.join(", ") || "none yet")}${a.last_affected.length ? `<span class="sub">last affected ${esc(a.last_affected.join(", "))}</span>` : ""}</td></tr>`).join("");
+  const body = `<article class="wrap narrow advisory">
+  <p class="dateline"><span class="mono">${esc(f.id)}</span>${f.cves.length ? `<span class="mono">${esc(f.cves.join(" "))}</span>` : ""}<span>${esc(fmtDate(f.published))}</span></p>
+  <h1 class="display">${esc(c.headline || f.feed_summary || f.id)}</h1>
+  <p class="meta">${urgencyBadge(c.urgency || "when-convenient")} <span>${esc(sevLabel(f.severity))}</span>${f.kev ? ` <strong class="kev">Known exploited (CISA)</strong>` : ""}</p>
+  <p class="lede">${esc(c.plain || "")}</p>
+  <h2 class="section-h">Who's exposed</h2><p>${esc(c.who || "")}</p>
+  <h2 class="section-h">Fix prompt for your coding agent</h2>
+  <pre class="prompt" id="fp">${esc(f.fix_prompt || "")}</pre><button class="copy" data-copy="fp" type="button">Copy prompt</button>
+  <p class="fine">Built from the feed data only, never written by a model. Review the change before you ship it.</p>
+  <h2 class="section-h">Facts from the feed</h2>
+  <table class="facts"><thead><tr><th scope="col">Package</th><th scope="col">Registry</th><th scope="col">Introduced</th><th scope="col">Fixed</th></tr></thead><tbody>${rows}</tbody></table>
+  ${f.cvss ? `<p class="fine mono">CVSS ${esc(f.cvss)}</p>` : ""}
+  <h2 class="section-h">Source summary</h2>
+  <blockquote class="source"><p>${esc(f.feed_summary || "")}</p>${f.feed_details ? `<details><summary>Full source text</summary><div class="source-text">${esc(f.feed_details).replace(/\n/g, "<br>")}</div></details>` : ""}</blockquote>
+  <p class="fine">Source: <a href="${esc(f.source.url)}" rel="noopener">${esc(f.source.name)}</a>, licensed CC-BY 4.0. ${writer}</p>
+  ${f.references.length ? `<h2 class="section-h">References</h2><ul class="refs">${f.references.map((r) => `<li><a href="${esc(r.url)}" rel="noopener nofollow">${esc(shortUrl(r.url))}</a> <span class="sub">${esc(r.type.toLowerCase())}</span></li>`).join("")}</ul>` : ""}
+  </article>`;
+  return html(200, renderPage({ title: `${c.headline || f.id} | Patchline`, description: (c.plain || f.feed_summary || "").slice(0, 160), path: `/a/${f.id}`, body, env }));
+}
+
+function shortUrl(u) {
+  try { const x = new URL(u); return (x.host + x.pathname).replace(/\/$/, "").slice(0, 80); } catch (_) { return u.slice(0, 80); }
+}
+
+async function libraryPage(env, url) {
+  const idx = await index(env);
+  const layer = url.searchParams.get("layer") || "";
+  const sev = url.searchParams.get("severity") || "";
+  const q = (url.searchParams.get("q") || "").trim().toLowerCase().slice(0, 80);
+  let rows = idx.advisories;
+  if (layer) rows = rows.filter((a) => a.packages.some((p) => p.layer === layer));
+  if (sev) rows = rows.filter((a) => a.severity === sev);
+  if (q) rows = rows.filter((a) => a.headline.toLowerCase().includes(q) || a.id.toLowerCase().includes(q) || a.packages.some((p) => p.name.toLowerCase().includes(q)));
+  const layers = ["framework", "auth", "database", "payments", "ai-sdk", "mcp", "build-and-tooling"];
+  const counts = Object.fromEntries(layers.map((l) => [l, idx.advisories.filter((a) => a.packages.some((p) => p.layer === l)).length]));
+  const body = `<section class="wrap">
+  <h1 class="display">The library</h1>
+  <p class="lede">Every advisory from the last 90 days that hits a watched package, newest first. ${idx.count} records.</p>
+  <form class="filters" method="get" action="/library">
+    <label for="q">Search</label><input id="q" name="q" value="${esc(q)}" placeholder="package or GHSA id">
+    <label for="severity">Severity</label><select id="severity" name="severity"><option value="">Any</option>${["CRITICAL", "HIGH", "MODERATE", "LOW"].map((s) => `<option value="${s}"${s === sev ? " selected" : ""}>${sevLabel(s)}</option>`).join("")}</select>
+    <input type="hidden" name="layer" value="${esc(layer)}"><button type="submit">Filter</button>
+  </form>
+  <nav class="layers" aria-label="Filter by layer"><a href="/library"${!layer ? ' aria-current="page"' : ""}>All</a>${layers.map((l) => `<a href="/library?layer=${l}"${l === layer ? ' aria-current="page"' : ""}>${esc(layerLabel(l))} <span class="mono">${counts[l]}</span></a>`).join("")}</nav>
+  ${advisoryTable(rows.slice(0, 400))}
+  </section>`;
+  return html(200, renderPage({ title: "Advisory library | Patchline", description: "Every recent security advisory for the vibe-coding stack, in plain English.", path: "/library", body, env }));
+}
+
+async function stackPage(env) {
+  const body = `<section class="wrap tool" data-wdi-product-proof="runnable-dom" data-wdi-source-ref="ASV-Labs/patchline site/public/app.js component:stack-watch"><div class="tool-head"><p class="kicker">Stack Watch</p><h1 class="display">What affects your app?</h1>
+  <p>Paste a <span class="mono">package-lock.json</span>, <span class="mono">package.json</span> or <span class="mono">requirements.txt</span>. It's parsed in your browser. Only package names and versions are sent, checked against OSV.dev, and not stored unless you subscribe to alerts.</p></div>${stackForm()}</section>`;
+  return html(200, renderPage({ title: "Stack Watch | Patchline", description: "Paste your package.json or lockfile and see which security advisories affect your app.", path: "/stack-watch", body, env }));
+}
+
+async function logPage(env) {
+  const rs = await runs(env);
+  let pubs = [];
+  try { pubs = (await env.DB.prepare("SELECT sha, run_id, received_at FROM publishes ORDER BY id DESC LIMIT 200").all()).results || []; } catch (_) {}
+  const shaByRun = Object.fromEntries(pubs.map((p) => [p.run_id, p.sha]));
+  const body = `<section class="wrap">
+  <h1 class="display">Run log</h1>
+  <p class="lede">Every run of the agent, newest first. Each one is a commit in the public <a href="https://github.com/${DATA_REPO}/commits/main">patchline-data</a> repo, with a record of what was collected, written and rejected, and why.</p>
+  <p class="honesty">Commit times come from the agent's machine. This is a public record, not a tamper-proof one.</p>
+  <table class="index log"><thead><tr><th scope="col">#</th><th scope="col">Run</th><th scope="col">New</th><th scope="col">Written</th><th scope="col">Rejected</th><th scope="col">Model</th><th scope="col">Commit</th></tr></thead><tbody>
+  ${rs.runs.slice(0, 120).map((r, i) => `<tr><td class="num mono"><a href="${runUrl(r)}">${String(rs.runs.length - i).padStart(3, "0")}</a></td>
+  <td data-label="Run"><a href="${runUrl(r)}">${esc(fmtDateTime(r.finished))}</a><span class="sub">${esc(r.label)}${r.brief ? " · built the brief" : ""}</span></td>
+  <td data-label="New" class="mono"><a href="${runUrl(r)}">${esc(String(r.new))}</a></td><td data-label="Written" class="mono"><a href="${runUrl(r)}">${esc(String(r.written))}</a></td><td data-label="Rejected" class="mono"><a href="${runUrl(r)}">${esc(String(r.rejected))}</a></td>
+  <td data-label="Model">${esc(modelLabel(r.model))}</td>
+  <td data-label="Commit" class="mono">${shaByRun[r.run_id] ? `<a href="https://github.com/${DATA_REPO}/commit/${esc(shaByRun[r.run_id])}">${esc(shaByRun[r.run_id].slice(0, 7))}</a>` : "–"}</td></tr>`).join("")}
+  </tbody></table></section>`;
+  return html(200, renderPage({ title: "Run log | Patchline", description: "Every run of the Patchline agent, with what it collected, wrote and rejected.", path: "/log", body, env }));
+}
+
+function runUrl(r) {
+  return `https://github.com/${DATA_REPO}/blob/main/runs/${esc(r.date_pt)}/${esc(r.run_id)}.json`;
+}
+
+function modelLabel(s) {
+  return { "not-asked": "skipped (nothing to write)", read: "wrote copy", "no-output": "no reply", "rejected-whole-reply": "reply rejected" }[s] || s;
+}
+
+function fmtDateTime(s) {
+  try {
+    return new Intl.DateTimeFormat("en-US", { timeZone: "America/Los_Angeles", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(new Date(s)) + " PT";
+  } catch (_) { return s; }
+}
+
+async function sponsorPage(env) {
+  const [idx, subs, rs, sp] = await Promise.all([index(env), subscriberCount(env), runs(env), sponsors(env)]);
+  const booked = (sp || []).filter((s) => s.approved && s.end >= ptDate());
+  const link = env.SPONSOR_PAYMENT_LINK || "";
+  const body = `<section class="wrap narrow">
+  <h1 class="display">Sponsor the brief</h1>
+  <p class="lede">One sponsor line in the 6 a.m. email and on every brief page for 7 days. $29. Self-serve.</p>
+  <h2 class="section-h">Audience, as of right now</h2>
+  <table class="facts"><tbody>
+  <tr><th scope="row">Confirmed subscribers</th><td class="mono">${subs} <cite class="sub">live count from the subscriber database, double opt-in only</cite></td></tr>
+  <tr><th scope="row">Advisories in the library</th><td class="mono"><a href="https://github.com/${DATA_REPO}">${idx.count}</a></td></tr>
+  <tr><th scope="row">Agent runs so far</th><td class="mono"><a href="/log">${rs.runs.length}</a></td></tr>
+  </tbody></table>
+  <p class="honesty">Patchline launched on November 29, 2026. These numbers are small and real, and they're live. We don't estimate impressions or promise clicks.</p>
+  <h2 class="section-h">How it works</h2>
+  <ol class="spine compact">
+    <li><span class="n">01</span><div><p>Pay $29 with the button below (Stripe).</p></div></li>
+    <li><span class="n">02</span><div><p>Email your one-line message (up to 120 characters) and the URL to <a href="mailto:saltyengineer@asv-labs.com?subject=Patchline%20sponsor">saltyengineer@asv-labs.com</a>.</p></div></li>
+    <li><span class="n">03</span><div><p>A person reviews it within 24 hours. Security tools, developer tools and hosting fit. No scanners that scan sites you don't own, no crypto, nothing misleading. Declined means a full refund.</p></div></li>
+    <li><span class="n">04</span><div><p>Your line runs for 7 days from the next brief, marked "Sponsor".</p></div></li>
+  </ol>
+  ${link ? `<p><a class="primary button" href="${esc(link)}" rel="noopener">Book a 7-day slot, $29</a></p>` : `<p class="honesty">Booking opens shortly. Email <a href="mailto:saltyengineer@asv-labs.com?subject=Patchline%20sponsor">saltyengineer@asv-labs.com</a> to hold a slot.</p>`}
+  <p class="fine">${booked.length} slot${booked.length === 1 ? "" : "s"} currently booked. Sponsors never influence what's covered or how.</p>
+  </section>`;
+  return html(200, renderPage({ title: "Sponsor | Patchline", description: "A 7-day sponsor line in the Patchline brief, $29, with live audience numbers.", path: "/sponsor", body, env }));
+}
+
+async function aboutPage(env) {
+  const idx = await index(env);
+  const body = `<section class="wrap narrow about">
+  <h1 class="display">About Patchline</h1>
+  <p class="lede">Patchline is a small business run by one AI agent, built by <a href="https://asv-labs.com">ASV Labs</a> for people who ship apps with AI coding tools.</p>
+  <ol class="spine">
+    <li><span class="n">01</span><div><h2>Who it's for</h2><p>People shipping apps with Claude Code, Cursor, Codex, Hermes and similar tools. You didn't hand-pick most of your dependencies, and you aren't paid to read security feeds. Patchline reads them for you and tells you, in plain English, which ones matter and exactly what to tell your coding agent.</p></div></li>
+    <li><span class="n">02</span><div><h2>What the agent does each day without anyone</h2><p>Four times a day: it pulls advisories for about ${esc(String(countPackages(idx)))} watched packages, writes plain-English copy for new ones, has its copy checked by a validator, and publishes everything as a public commit. Every morning it builds the brief, emails it to subscribers and drafts a social post. Quiet runs skip the model entirely and cost nothing.</p></div></li>
+    <li><span class="n">03</span><div><h2>Where the data comes from</h2><p><a href="https://osv.dev">OSV.dev</a>, which includes the GitHub Advisory Database (CC-BY 4.0), and CISA's Known Exploited Vulnerabilities catalog. Facts are copied by a script and never touched by a model. Stack Watch checks your packages against the OSV API live.</p></div></li>
+    <li><span class="n">04</span><div><h2>How it makes its first $100</h2><p>Self-serve sponsor slots: $29 for 7 days in the brief, paid through Stripe. Four slots clears $100. Later: a paid tier with private stack alerts for teams.</p></div></li>
+    <li><span class="n">05</span><div><h2>What a person still does by hand</h2><p>Approves each sponsor line before it runs. Posts the agent's social drafts. Reviews the watchlist, the validator and the code changes the agent proposes. Handles refunds and email.</p></div></li>
+  </ol>
+  <h2 class="section-h">What it is not</h2>
+  <p>It isn't a scanner and doesn't touch your site. It isn't professional security advice. It covers advisories for the watched packages, not every possible risk in your app. It's free to read.</p>
+  <h2 class="section-h">Roadmap</h2>
+  <p>A weekly growth routine, in which the agent reads anonymous page analytics and proposes page and search improvements as a pull request. A site checker that only runs on sites you prove you own. Agent-drafted sponsor outreach, reviewed by a person.</p>
+  </section>`;
+  return html(200, renderPage({ title: "About | Patchline", description: "Who Patchline is for, what its agent does each day, where the data comes from and what a person still does.", path: "/about", body, env }));
+}
+
+function privacyPage(env) {
+  const body = `<section class="wrap narrow prose"><h1 class="display">Privacy</h1>
+  <p>Last updated November 29, 2026. Patchline is run by ASV Labs.</p>
+  <h2 class="section-h">What we store</h2>
+  <p><strong>If you subscribe:</strong> your email address, its status (pending, active, unsubscribed), when you signed up and confirmed, a one-way hash of your IP address for rate limiting, and, if you choose to save one, the list of package names and versions you want alerts for.</p>
+  <p><strong>Stack Watch:</strong> the package names and versions your browser sends are forwarded to OSV.dev to find matches and are not stored. The file you paste is never uploaded; it's parsed in your browser.</p>
+  <p><strong>Analytics:</strong> Cloudflare Web Analytics, which uses no cookies and doesn't track you across sites. No ad trackers.</p>
+  <h2 class="section-h">Who processes it</h2>
+  <p>Cloudflare (hosting and database), Resend (sending email), Stripe (sponsor payments, for sponsors only), OSV.dev (Stack Watch lookups: package names and versions only).</p>
+  <h2 class="section-h">Your choices</h2>
+  <p>Every email has a one-click unsubscribe, and unsubscribing deletes your saved package list. To have your record deleted entirely, email <a href="mailto:saltyengineer@asv-labs.com?subject=Patchline%20data%20deletion">saltyengineer@asv-labs.com</a>.</p></section>`;
+  return html(200, renderPage({ title: "Privacy | Patchline", description: "What Patchline stores and who processes it.", path: "/privacy", body, env }));
+}
+
+function termsPage(env) {
+  const body = `<section class="wrap narrow prose"><h1 class="display">Terms</h1>
+  <p>Last updated November 29, 2026.</p>
+  <h2 class="section-h">No warranty, not advice</h2>
+  <p>Patchline is provided as is, with no warranty of any kind. It is not professional security advice. Advisories can be incomplete, late or wrong, and Patchline only covers advisories for the packages it watches. Fix prompts are generated from public feed data; check every change, upgrade and command before you run or ship it. ASV Labs isn't liable for broken builds, missed vulnerabilities or anything that results from using Patchline.</p>
+  <h2 class="section-h">Data and licence</h2>
+  <p>Advisory facts come from OSV.dev and the GitHub Advisory Database under CC-BY 4.0, and from CISA's Known Exploited Vulnerabilities catalog. Patchline's own copy is also offered under CC-BY 4.0; credit "Patchline by ASV Labs" with a link.</p>
+  <h2 class="section-h">Sponsors</h2>
+  <p>$29 buys one sponsor line for 7 days in the email brief and on brief pages, subject to editorial approval. A declined slot gets a full refund. No guaranteed clicks or impressions. Sponsors have no say in coverage.</p>
+  <h2 class="section-h">Acceptable use</h2>
+  <p>Don't use Stack Watch or the site to attack anyone, and don't send automated traffic beyond reasonable personal use. We rate-limit and may block abuse.</p>
+  <h2 class="section-h">Contact</h2><p><a href="mailto:saltyengineer@asv-labs.com">saltyengineer@asv-labs.com</a></p></section>`;
+  return html(200, renderPage({ title: "Terms | Patchline", description: "Patchline terms: no warranty, data licence, sponsors.", path: "/terms", body, env }));
+}
+
+async function rss(env) {
+  const idx = await index(env);
+  const items = idx.advisories.slice(0, 50).map((a) => `<item><title>${esc(a.headline)}</title><link>${SITE}/a/${encodeURIComponent(a.id)}</link><guid isPermaLink="false">${esc(a.id)}</guid><pubDate>${new Date(a.published).toUTCString()}</pubDate><description>${esc(`${urgencyLabel(a.urgency)} · ${sevLabel(a.severity)} · ${pkgLine(a)}`)}</description></item>`).join("");
+  return new Response(`<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Patchline</title><link>${SITE}</link><description>Security advisories for the vibe-coding stack, in plain English.</description>${items}</channel></rss>`, { headers: { "Content-Type": "application/rss+xml; charset=utf-8", "Cache-Control": "public, max-age=300" } });
+}
+
+async function sitemap(env) {
+  const [idx, dates] = await Promise.all([index(env), briefDates(env)]);
+  const urls = ["/", "/library", "/stack-watch", "/today", "/log", "/about", "/sponsor"].concat(dates.map((d) => `/brief/${d}`), idx.advisories.map((a) => `/a/${encodeURIComponent(a.id)}`));
+  return new Response(`<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${urls.map((u) => `<url><loc>${SITE}${u}</loc></url>`).join("")}</urlset>`, { headers: { "Content-Type": "application/xml", "Cache-Control": "public, max-age=3600" } });
+}
+
+async function llms(env) {
+  const idx = await index(env);
+  return text(200, `# Patchline\n\n> Plain-English security advisories for the packages AI-built apps ship (Next.js, Supabase, Stripe, AI SDKs, MCP and more), each with a data-only fix prompt for a coding agent. Run by one AI agent; data from OSV.dev and the GitHub Advisory Database (CC-BY 4.0).\n\n- [Library](${SITE}/library): ${idx.count} advisories\n- [Today's brief](${SITE}/today)\n- [Stack Watch](${SITE}/stack-watch)\n- [Raw data](https://github.com/${DATA_REPO})\n- [About](${SITE}/about)\n`);
+}
+
+// ---------------------------------------------------------------- Stack Watch API
+const NAME_RE = { npm: /^(@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]{0,213}$/i, PyPI: /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/ };
+const VER_RE = /^[0-9][0-9A-Za-z.+-]{0,63}$/;
+
+async function stackWatchApi(request, env) {
+  if (!sameOrigin(request)) return json(403, { error: "cross-origin request refused" });
+  const len = Number(request.headers.get("content-length") || 0);
+  if (len > MAX_STACK_BODY) return json(413, { error: "too large" });
+  const raw = await request.text();
+  if (raw.length > MAX_STACK_BODY) return json(413, { error: "too large" });
+  if (!(await rateOk(env, request, "stack", 30, 3600))) return json(429, { error: "Too many checks from your network. Try again in an hour." });
+  let body;
+  try { body = JSON.parse(raw); } catch (_) { return json(400, { error: "bad JSON" }); }
+  const pkgs = Array.isArray(body && body.packages) ? body.packages : null;
+  if (!pkgs || !pkgs.length) return json(400, { error: "no packages" });
+  if (pkgs.length > MAX_STACK_PKGS) return json(400, { error: `at most ${MAX_STACK_PKGS} packages per check` });
+  const clean = [];
+  const seen = new Set();
+  for (const p of pkgs) {
+    if (!p || typeof p !== "object") continue;
+    const eco = p.ecosystem === "PyPI" ? "PyPI" : p.ecosystem === "npm" ? "npm" : null;
+    if (!eco || typeof p.name !== "string" || typeof p.version !== "string") continue;
+    if (!NAME_RE[eco].test(p.name) || !VER_RE.test(p.version)) continue;
+    const k = `${eco}:${p.name.toLowerCase()}@${p.version}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    clean.push({ ecosystem: eco, name: p.name, version: p.version });
+  }
+  if (!clean.length) return json(400, { error: "no valid package names and versions found" });
+
+  // One subrequest: OSV does the exact version matching.
+  const osv = await fetch(OSV_BATCH, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "User-Agent": "patchline/1 (+https://patchline.asv-labs.com)" },
+    body: JSON.stringify({ queries: clean.map((p) => ({ package: { ecosystem: p.ecosystem, name: p.name }, version: p.version })) }),
+  });
+  if (!osv.ok) return json(502, { error: "OSV.dev didn't answer. Try again shortly." });
+  const res = await osv.json();
+  const idx = await index(env);
+  const byAlias = new Map();
+  for (const a of idx.advisories) byAlias.set(a.id, a);
+  const lib = await aliasMap(env, idx);
+  const out = [];
+  (res.results || []).forEach((r, i) => {
+    const vulns = (r && r.vulns) || [];
+    if (!vulns.length) return;
+    const hits = vulns.slice(0, 40).map((v) => {
+      const a = byAlias.get(v.id) || lib.get(v.id);
+      return a ? { id: a.id, headline: a.headline, urgency: a.urgency, severity: a.severity, fixed: [...new Set(a.packages.filter((x) => x.name.toLowerCase() === clean[i].name.toLowerCase()).flatMap((x) => x.fixed))], inLibrary: true }
+        : { id: v.id, inLibrary: false, url: `https://osv.dev/vulnerability/${encodeURIComponent(v.id)}` };
+    });
+    out.push({ ...clean[i], count: vulns.length, hits, more: Math.max(0, vulns.length - 40) });
+  });
+  const rank = { "patch-now": 0, "this-week": 1, "when-convenient": 2, watch: 3 };
+  out.sort((a, b) => Math.min(...a.hits.map((h) => rank[h.urgency] ?? 4)) - Math.min(...b.hits.map((h) => rank[h.urgency] ?? 4)));
+  return json(200, { checked: clean.length, affected: out.length, results: out, data_sha: await currentSha(env) });
+}
+
+async function aliasMap(env, idx) {
+  // OSV may answer with a PYSEC or CVE-based id for a record we store under its GHSA id.
+  const m = new Map();
+  const al = await dataFile(env, "aliases.json").catch(() => null);
+  if (al) for (const [alias, id] of Object.entries(al)) { const a = idx.advisories.find((x) => x.id === id); if (a) m.set(alias, a); }
+  return m;
+}
+
+function sameOrigin(request) {
+  const o = request.headers.get("origin");
+  const s = request.headers.get("sec-fetch-site");
+  if (s && s !== "same-origin" && s !== "none") return false;
+  if (o && o !== new URL(request.url).origin) return false;
+  return true;
+}
+
+// ---------------------------------------------------------------- subscribe / confirm / unsubscribe
+const EMAIL_RE = /^[^\s@<>()",;:]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}$/;
+
+async function subscribe(request, env, url) {
+  const back = (s) => Response.redirect(`${url.origin}/?s=${s}#subscribe`, 303);
+  if (!sameOrigin(request)) return back("bad");
+  const form = await request.formData().catch(() => null);
+  if (!form) return back("bad");
+  if ((form.get("website") || "").toString().trim()) return back("check"); // honeypot: pretend success
+  const email = (form.get("email") || "").toString().trim().toLowerCase();
+  if (email.length > 254 || !EMAIL_RE.test(email)) return back("bad");
+  if (env.TURNSTILE_SECRET) {
+    const ok = await turnstileOk(env, (form.get("cf-turnstile-response") || "").toString(), request.headers.get("cf-connecting-ip"));
+    if (!ok) return back("bad");
+  }
+  if (!(await rateOk(env, request, "subscribe", 5, 3600))) return back("slow");
+  const existing = await env.DB.prepare("SELECT status, token FROM subscribers WHERE email = ?").bind(email).first();
+  if (existing && existing.status === "active") return back("check"); // don't reveal membership
+  if (!(await emailBudget(env, 1))) return back("cap");
+  const token = existing ? existing.token : randomToken();
+  if (!existing) {
+    await env.DB.prepare("INSERT INTO subscribers (email, status, token, ip_hash) VALUES (?, 'pending', ?, ?)").bind(email, token, await ipHash(request, env)).run();
+  } else {
+    await env.DB.prepare("UPDATE subscribers SET status = 'pending', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE email = ?").bind(email).run();
+  }
+  const link = `${SITE}/confirm?t=${token}`;
+  await sendEmails(env, [{
+    to: email,
+    subject: "Confirm your Patchline subscription",
+    text: `Confirm you want the Patchline 6 a.m. brief:\n\n${link}\n\nIf you didn't ask for this, ignore this email and nothing happens.\n\n${footerText(token)}`,
+    html: emailShell(`<p>Confirm you want the Patchline 6 a.m. brief.</p><p><a href="${link}" style="color:#C2410C;font-weight:bold">Confirm my subscription</a></p><p style="color:#555">If you didn't ask for this, ignore this email and nothing happens.</p>`, token, env),
+    token,
+  }]);
+  return back("check");
+}
+
+async function confirm(request, env, url) {
+  const t = url.searchParams.get("t") || "";
+  if (!/^[a-f0-9]{48}$/.test(t)) return notFound();
+  // GET shows a button (mail scanners prefetch links); POST confirms.
+  if (request.method === "POST") {
+    const r = await env.DB.prepare("UPDATE subscribers SET status = 'active', confirmed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE token = ? AND status = 'pending'").bind(t).run();
+    return Response.redirect(`${url.origin}/?s=confirmed#subscribe`, 303);
+  }
+  return html(200, renderPage({ title: "Confirm | Patchline", path: "/confirm", noindex: true, env, body: `<section class="wrap narrow"><h1 class="display">One click to confirm.</h1><form method="post" action="/confirm?t=${t}"><button class="primary" type="submit">Confirm my subscription</button></form></section>` }));
+}
+
+async function unsubscribe(request, env, url) {
+  const t = url.searchParams.get("t") || "";
+  if (!/^[a-f0-9]{48}$/.test(t)) return notFound();
+  if (request.method === "POST") {
+    const body = (await request.text()).slice(0, 200);
+    await env.DB.prepare("UPDATE subscribers SET status = 'unsubscribed', stack_json = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE token = ?").bind(t).run();
+    if (body.includes("List-Unsubscribe=One-Click")) return text(200, "unsubscribed"); // RFC 8058 one-click from the mail client
+    return html(200, renderPage({ title: "Unsubscribed | Patchline", path: "/unsubscribe", noindex: true, env, body: `<section class="wrap narrow"><h1 class="display">You're unsubscribed.</h1><p>No more briefs. Your saved package list is deleted.</p></section>` }));
+  }
+  return html(200, renderPage({ title: "Unsubscribe | Patchline", path: "/unsubscribe", noindex: true, env, body: `<section class="wrap narrow"><h1 class="display">Stop the brief?</h1><form method="post" action="/unsubscribe?t=${t}"><button class="primary" type="submit">Unsubscribe</button></form></section>` }));
+}
+
+async function turnstileOk(env, token, ip) {
+  if (!token) return false;
+  const fd = new FormData();
+  fd.append("secret", env.TURNSTILE_SECRET);
+  fd.append("response", token);
+  if (ip) fd.append("remoteip", ip);
+  const r = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", { method: "POST", body: fd });
+  const j = await r.json().catch(() => ({}));
+  return !!j.success;
+}
+
+// ---------------------------------------------------------------- email
+function footerText(token) {
+  return `Patchline by ASV Labs. ${'{'}POSTAL{'}'}\nUnsubscribe: ${SITE}/unsubscribe?t=${token}`;
+}
+
+function emailShell(inner, token, env) {
+  const addr = esc(env.POSTAL_ADDRESS || "");
+  return `<!doctype html><html><body style="margin:0;background:#F3EFE6;font-family:Georgia,serif;color:#16130F"><div style="max-width:600px;margin:0 auto;padding:28px 20px">
+  <p style="font:bold 13px/1 ui-monospace,Menlo,monospace;letter-spacing:.08em;text-transform:uppercase;border-bottom:2px solid #16130F;padding-bottom:10px">Patchline</p>
+  <div style="font:16px/1.55 Georgia,serif">${inner}</div>
+  <p style="margin-top:32px;border-top:1px solid #16130F;padding-top:12px;font:12px/1.5 -apple-system,Segoe UI,sans-serif;color:#555">Patchline by ASV Labs${addr ? `, ${addr}` : ""}. Not professional security advice; check every change before you ship it. <a href="${SITE}/unsubscribe?t=${token}" style="color:#555">Unsubscribe in one click</a>.</p>
+  </div></body></html>`;
+}
+
+async function emailBudget(env, n) {
+  const day = ptDate();
+  const r = await env.DB.prepare("SELECT count FROM email_days WHERE day = ?").bind(day).first();
+  return ((r && r.count) || 0) + n <= EMAIL_DAILY_CAP;
+}
+
+async function sendEmails(env, msgs) {
+  if (!env.RESEND_API_KEY || !env.EMAIL_FROM) {
+    console.log("email not configured; would send", msgs.length);
+    return { sent: 0, skipped: msgs.length };
+  }
+  let sent = 0;
+  for (let i = 0; i < msgs.length; i += 100) {
+    const chunk = msgs.slice(i, i + 100).map((m) => ({
+      from: env.EMAIL_FROM, to: [m.to], subject: m.subject, html: m.html, text: m.text.replace("{POSTAL}", env.POSTAL_ADDRESS || ""),
+      headers: { "List-Unsubscribe": `<${SITE}/unsubscribe?t=${m.token}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" },
+    }));
+    const r = await fetch("https://api.resend.com/emails/batch", { method: "POST", headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, "Content-Type": "application/json" }, body: JSON.stringify(chunk) });
+    if (!r.ok) { console.error("resend batch failed", r.status, (await r.text()).slice(0, 300)); break; }
+    sent += chunk.length;
+  }
+  if (sent) {
+    await env.DB.prepare("INSERT INTO email_days (day, count) VALUES (?, ?) ON CONFLICT(day) DO UPDATE SET count = count + excluded.count").bind(ptDate(), sent).run();
+  }
+  return { sent };
+}
+
+// ---------------------------------------------------------------- signed publish hook
+async function publishHook(request, env, ctx) {
+  if (!env.PUBLISH_SIGNING_KEY) return json(503, { error: "not configured" });
+  const ts = request.headers.get("x-patchline-timestamp") || "";
+  const sig = request.headers.get("x-patchline-signature") || "";
+  const raw = await request.text();
+  if (raw.length > 2048 || !/^\d{10}$/.test(ts) || !/^[0-9a-f]{64}$/.test(sig)) return json(400, { error: "bad request" });
+  if (Math.abs(Date.now() / 1000 - Number(ts)) > 300) return json(401, { error: "stale" });
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(env.PUBLISH_SIGNING_KEY), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+  const ok = await crypto.subtle.verify("HMAC", key, hexToBytes(sig), new TextEncoder().encode(`${ts}.${raw}`));
+  if (!ok) return json(401, { error: "bad signature" });
+  let body;
+  try { body = JSON.parse(raw); } catch (_) { return json(400, { error: "bad json" }); }
+  const { sha, date, send_brief, run_id } = body || {};
+  if (!/^[0-9a-f]{40}$/.test(sha || "") || !/^\d{4}-\d{2}-\d{2}$/.test(date || "")) return json(400, { error: "bad fields" });
+  // replay guard: the same signature can only be used once
+  const dup = await env.DB.prepare("SELECT 1 FROM publishes WHERE sig = ?").bind(sig).first();
+  if (dup) return json(409, { error: "replay" });
+  // the commit must exist in the public data repo
+  const check = await fetch(`${env.DATA_BASE || `https://raw.githubusercontent.com/${DATA_REPO}`}/${sha}/index.json`);
+  if (!check.ok) return json(422, { error: "commit not found in data repo" });
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO publishes (sha, run_id, date, sig) VALUES (?, ?, ?, ?)").bind(sha, String(run_id || "").slice(0, 40), date, sig),
+    env.DB.prepare("INSERT INTO meta (key, value) VALUES ('data_sha', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(sha),
+  ]);
+  let send = null;
+  if (send_brief) send = await sendBrief(env, date, sha);
+  return json(200, { ok: true, sha, send });
+}
+
+async function sendBrief(env, date, sha) {
+  // one send per date, ever: the UNIQUE primary key on sends.date is the lock
+  try {
+    await env.DB.prepare("INSERT INTO sends (date, status) VALUES (?, 'sending')").bind(date).run();
+  } catch (_) {
+    return { status: "already-sent" };
+  }
+  const brief = await dataFile(env, `briefs/${date}.json`, sha);
+  if (!brief) { await env.DB.prepare("UPDATE sends SET status = 'no-brief' WHERE date = ?").bind(date).run(); return { status: "no-brief" }; }
+  const [idx, checks, sp] = await Promise.all([dataFile(env, "index.json", sha), dataFile(env, "hardening.json", sha), dataFile(env, "sponsors.json", sha).catch(() => null)]);
+  const subs = (await env.DB.prepare("SELECT email, token FROM subscribers WHERE status = 'active' ORDER BY id").all()).results || [];
+  const day = ptDate();
+  const used = ((await env.DB.prepare("SELECT count FROM email_days WHERE day = ?").bind(day).first()) || {}).count || 0;
+  const room = Math.max(0, EMAIL_DAILY_CAP - used);
+  const list = subs.slice(0, room);
+  const { subject, htmlBody, textBody } = renderBriefEmail(brief, idx, checks, activeSponsor(sp, date));
+  const r = await sendEmails(env, list.map((s) => ({ to: s.email, token: s.token, subject, html: emailShell(htmlBody, s.token, env), text: `${textBody}\n\n${footerText(s.token)}` })));
+  await env.DB.prepare("UPDATE sends SET status = ?, recipients = ?, sent_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE date = ?").bind(subs.length > room ? "partial-cap" : "sent", r.sent || 0, date).run();
+  return { status: "sent", recipients: r.sent || 0, over_cap: Math.max(0, subs.length - room) };
+}
+
+function renderBriefEmail(brief, idx, checks, sponsor) {
+  const byId = Object.fromEntries(idx.advisories.map((a) => [a.id, a]));
+  const news = brief.new.map((id) => byId[id]).filter(Boolean);
+  const top = brief.top ? byId[brief.top] : null;
+  const check = checks.find((c) => c.id === brief.hardening);
+  const subject = brief.quiet ? `Patchline ${brief.date}: quiet day${top ? `, still open: ${top.packages[0].name}` : ""}` : `Patchline ${brief.date}: ${news.length} new for the stack`;
+  const line = (a) => `<p style="margin:0 0 14px"><a href="${SITE}/a/${encodeURIComponent(a.id)}" style="color:#16130F;font-weight:bold">${esc(a.headline)}</a><br><span style="font:13px ui-monospace,Menlo,monospace;color:#555">${esc(urgencyLabel(a.urgency))} · ${esc(pkgLine(a))}</span></p>`;
+  let h = brief.quiet ? `<p><strong>Nothing new in the last 24 hours.</strong> No new advisories hit the watched packages. Quiet days are normal.</p>` : `<p><strong>${news.length} new advisor${news.length === 1 ? "y" : "ies"}</strong></p>${news.map(line).join("")}`;
+  if (top) h += `<p style="margin-top:24px;font:bold 12px ui-monospace,monospace;text-transform:uppercase;letter-spacing:.06em">Most serious this fortnight</p>${line(top)}`;
+  if (check) h += `<p style="margin-top:24px;font:bold 12px ui-monospace,monospace;text-transform:uppercase;letter-spacing:.06em">Today's hardening check</p><p><strong>${esc(check.title)}.</strong> ${esc(check.why)} <a href="${SITE}/brief/${brief.date}" style="color:#C2410C">Get the prompt</a></p>`;
+  if (sponsor) h += `<p style="margin-top:24px;font-size:14px;color:#555">Sponsor: <a href="${esc(sponsor.url)}" style="color:#555">${esc(sponsor.name)}</a>, ${esc(sponsor.line)}</p>`;
+  const t = [brief.quiet ? "Nothing new in the last 24 hours. Quiet days are normal." : `${news.length} new:`, ...news.map((a) => `- ${a.headline}\n  ${SITE}/a/${a.id}`), top ? `\nMost serious this fortnight:\n- ${top.headline}\n  ${SITE}/a/${top.id}` : "", check ? `\nToday's check: ${check.title}\n${SITE}/brief/${brief.date}` : "", sponsor ? `\nSponsor: ${sponsor.name}, ${sponsor.line} ${sponsor.url}` : ""].join("\n");
+  return { subject, htmlBody: h, textBody: t };
+}
+
+// ---------------------------------------------------------------- utilities
+async function rateOk(env, request, kind, max, windowSec) {
+  try {
+    const h = await ipHash(request, env);
+    const since = new Date(Date.now() - windowSec * 1000).toISOString();
+    const r = await env.DB.prepare("SELECT COUNT(*) AS n FROM attempts WHERE ip_hash = ? AND kind = ? AND created_at > ?").bind(h, kind, since).first();
+    if (r && r.n >= max) return false;
+    await env.DB.prepare("INSERT INTO attempts (ip_hash, kind) VALUES (?, ?)").bind(h, kind).run();
+    return true;
+  } catch (e) {
+    console.error("rate limiter", String(e).slice(0, 200));
+    return true; // fail open on our own DB errors, never on bad input
+  }
+}
+
+async function ipHash(request, env) {
+  const ip = request.headers.get("cf-connecting-ip") || "0.0.0.0";
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${env.IP_SALT || "patchline"}:${ip}`));
+  return [...new Uint8Array(d)].slice(0, 12).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function randomToken() {
+  const b = new Uint8Array(24);
+  crypto.getRandomValues(b);
+  return [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+function hexToBytes(h) {
+  const out = new Uint8Array(h.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(h.substr(i * 2, 2), 16);
+  return out;
+}
+
+function html(status, body) {
+  return new Response(body, { status, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": status === 200 ? "public, max-age=60" : "no-store" } });
+}
+function json(status, obj) {
+  return new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" } });
+}
+function text(status, s) {
+  return new Response(s, { status, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+}
+function notFound() {
+  return html(404, renderPage({ title: "Not found | Patchline", noindex: true, body: `<section class="wrap narrow"><h1 class="display">Not here.</h1><p>Try the <a href="/library">library</a> or <a href="/">today's desk</a>.</p></section>` }));
+}
+
+function withHeaders(res, url) {
+  const r = new Response(res.body, res);
+  const ts = "https://challenges.cloudflare.com";
+  r.headers.set("Content-Security-Policy", `default-src 'none'; script-src 'self' ${ts} https://static.cloudflareinsights.com; style-src 'self'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; frame-src ${ts}; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`);
+  r.headers.set("X-Content-Type-Options", "nosniff");
+  r.headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
+  r.headers.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  r.headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()");
+  r.headers.set("Cross-Origin-Opener-Policy", "same-origin");
+  return r;
+}

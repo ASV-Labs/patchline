@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "note": "Packages the vibe-coding stack actually ships. Grouped by layer for the brief. Edit by PR only.",
+  "layers": {
+    "framework": {
+      "npm": ["next", "react", "react-dom", "react-server-dom-webpack", "react-server-dom-turbopack", "vite", "@vitejs/plugin-react", "astro", "@astrojs/node", "nuxt", "vue", "svelte", "@sveltejs/kit", "@remix-run/node", "@remix-run/react", "react-router", "solid-js", "express", "fastify", "hono", "koa", "@nestjs/core", "elysia", "h3", "nitropack"],
+      "PyPI": ["fastapi", "starlette", "flask", "django", "uvicorn", "gunicorn", "streamlit", "gradio", "aiohttp", "werkzeug", "jinja2"]
+    },
+    "auth": {
+      "npm": ["next-auth", "@auth/core", "better-auth", "@clerk/nextjs", "@clerk/clerk-sdk-node", "lucia", "passport", "jsonwebtoken", "jose", "bcrypt", "bcryptjs", "@supabase/auth-js", "firebase-admin", "oauth4webapi", "iron-session", "express-session", "cookie"],
+      "PyPI": ["pyjwt", "python-jose", "authlib", "passlib", "bcrypt", "django-allauth", "itsdangerous"]
+    },
+    "database": {
+      "npm": ["@supabase/supabase-js", "@supabase/ssr", "prisma", "@prisma/client", "drizzle-orm", "mongoose", "mongodb", "pg", "mysql2", "@neondatabase/serverless", "@libsql/client", "@planetscale/database", "firebase", "ioredis", "redis", "@upstash/redis", "sequelize", "typeorm", "knex", "convex"],
+      "PyPI": ["supabase", "sqlalchemy", "psycopg2", "psycopg", "pymongo", "redis", "prisma", "peewee", "asyncpg"]
+    },
+    "payments": {
+      "npm": ["stripe", "@stripe/stripe-js", "@lemonsqueezy/lemonsqueezy.js", "@paypal/checkout-server-sdk", "@polar-sh/sdk"],
+      "PyPI": ["stripe"]
+    },
+    "ai-sdk": {
+      "npm": ["ai", "@ai-sdk/openai", "@ai-sdk/anthropic", "@ai-sdk/react", "openai", "@anthropic-ai/sdk", "@google/genai", "@google/generative-ai", "langchain", "@langchain/core", "@langchain/community", "llamaindex", "@mastra/core", "@xenova/transformers"],
+      "PyPI": ["openai", "anthropic", "google-genai", "langchain", "langchain-core", "langchain-community", "langchain-experimental", "llama-index", "llama-index-core", "transformers", "torch", "litellm", "crewai", "autogen-agentchat", "vllm", "ollama", "chromadb", "pydantic-ai", "instructor", "haystack-ai"]
+    },
+    "mcp": {
+      "npm": ["@modelcontextprotocol/sdk", "@modelcontextprotocol/inspector", "mcp-remote", "@modelcontextprotocol/server-filesystem", "@modelcontextprotocol/server-github", "@playwright/mcp", "fastmcp"],
+      "PyPI": ["mcp", "fastmcp", "mcp-server-git", "mcp-server-fetch"]
+    },
+    "build-and-tooling": {
+      "npm": ["webpack", "esbuild", "rollup", "turbo", "@vercel/node", "wrangler", "vercel", "dotenv", "zod", "axios", "node-fetch", "undici", "ws", "socket.io", "multer", "formidable", "sharp", "jimp", "puppeteer", "playwright", "tar", "path-to-regexp", "body-parser", "cross-spawn", "nanoid", "uuid", "lodash", "semver", "postcss", "tailwindcss", "marked", "dompurify", "sanitize-html", "xlsx", "pdfjs-dist", "katex", "highlight.js", "prismjs", "http-proxy-middleware", "serialize-javascript"],
+      "PyPI": ["requests", "urllib3", "httpx", "pydantic", "pillow", "pyyaml", "cryptography", "python-multipart", "setuptools", "certifi", "beautifulsoup4", "lxml", "selenium", "playwright", "python-dotenv", "celery", "boto3", "pandas", "numpy", "markdown"]
+    }
+  }
+}
