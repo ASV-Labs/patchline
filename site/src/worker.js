@@ -232,7 +232,7 @@ function heroSection(pk, lastRun, idx) {
       <p class="ch-label"><i></i><span data-n="01 / ">Exposure</span></p>
       <h1>You shipped with AI. You inherited hundreds of packages.</h1>
       <p class="hero-body">Next.js, Supabase, Stripe, the AI SDKs, MCP. When one of them gets a security hole, nobody tells you. Patchline does.</p>
-      <p class="hero-body">Free: check your lockfile against every known advisory in seconds, and get a short 6 a.m. email when a new one hits your stack.</p>
+      <p class="hero-body">Free: check your lockfile against every known advisory in seconds, and get a short 6 a.m. email when a new one hits the vibe-coding stack.</p>
       <p class="hero-cue" aria-hidden="true">Scroll ↓</p>
     </div></div></div>
     <div class="hero-chapter ch-2" data-ch="2">${kf(2, "The same developer, hood down, upright in flat gray pre-dawn light, reading the screen", false)}<div class="wrap"><div class="hero-copy">
