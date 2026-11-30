@@ -173,6 +173,11 @@ button:hover, .button:hover { border-color: var(--text-2); color: var(--text); }
 .note { padding: 12px 16px; margin: 14px 0 0; font-size: .92rem; border-left: 2px solid var(--blue); background-color: var(--bg-3); }
 .note.warn { border-color: var(--amber); }
 .note.ok { border-color: #3FB37F; }
+.subscribe .sub-form.sub-done { border-left: 2px solid #3FB37F; }
+.sub-form > .note:first-child { margin: 0 0 16px; }
+.sub-done .sub-done-h { font-family: var(--display, inherit); font-size: 1.5rem; font-weight: 800; color: var(--text); margin: 0 0 8px; }
+.sub-done p { margin: 0; }
+.sub-done .sub-done-h + p { color: var(--text-2); }
 .filters { display: grid; grid-template-columns: auto 1fr auto 180px auto; gap: 10px; align-items: center; margin: 20px 0 16px; }
 .filters label { margin: 0; }
 .layers { display: flex; flex-wrap: wrap; gap: 8px 20px; margin: 0 0 18px; padding: 12px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); font: 500 .84rem/1.4 var(--mono); }
