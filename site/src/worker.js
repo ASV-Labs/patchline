@@ -500,9 +500,9 @@ async function aboutPage(env) {
 
 function privacyPage(env) {
   const body = `<section class="wrap narrow prose"><h1 class="display">Privacy</h1>
-  <p>Last updated November 29, 2026 (evening). Patchline is run by ASV Labs.</p>
+  <p>Last updated November 29, 2026 (evening). Patchline is run by A Salty Vet (ASV Labs).</p>
   <h2 class="section-h">What we store</h2>
-  <p><strong>If you subscribe:</strong> your email address, its status (pending, active, unsubscribed), when you signed up and confirmed, a random token used in your confirm and unsubscribe links, and a one-way, salted hash of the IP address you signed up from.</p>
+  <p><strong>If you subscribe:</strong> your email address, its status (pending, active, unsubscribed), when you signed up and confirmed, an unsubscribe token kept for as long as the subscription exists and used only in unsubscribe links, a separate confirm code used only in the confirm email (it works once, expires after 7 days, and is cleared after a successful confirm), and a one-way, salted hash of the IP address you signed up from.</p>
   <p><strong>Rate limiting:</strong> when you sign up or run a Stack Watch check, a salted hash of your IP address and the time are kept for up to 2 days so one network can't flood the site. The salt is a secret, so the hash can't be turned back into an address by trying them all.</p>
   <p><strong>Stack Watch:</strong> the package names and versions your browser sends are forwarded to OSV.dev to find matches and aren't kept. The file you paste is never uploaded; it's parsed in your browser. Private package names in a lockfile are sent too, so check before you paste one you'd rather not share.</p>
   <p><strong>Sponsors:</strong> for a paid booking we keep the name, email and payment reference Stripe sends us, and the sponsor line, link and dates.</p>
@@ -510,7 +510,7 @@ function privacyPage(env) {
   <h2 class="section-h">Who processes it</h2>
   <p>Cloudflare (hosting and database), Resend (sending email), Stripe (sponsor payments, for sponsors only), OSV.dev (Stack Watch lookups: package names and versions only).</p>
   <h2 class="section-h">Your choices</h2>
-  <p>Every email has an unsubscribe link (mail apps that support it show a one-click button). To have your record deleted entirely, email <a href="mailto:saltyengineer@asv-labs.com?subject=Patchline%20data%20deletion">saltyengineer@asv-labs.com</a>.</p></section>`;
+  <p>The daily brief has an unsubscribe link (mail apps that support it show a one-click button). The confirm email does not include an unsubscribe link. To have your record deleted entirely, email <a href="mailto:saltyengineer@asv-labs.com?subject=Patchline%20data%20deletion">saltyengineer@asv-labs.com</a>.</p></section>`;
   return html(200, renderPage({ title: "Privacy | Patchline", description: "What Patchline stores and who processes it.", path: "/privacy", body, env }));
 }
 

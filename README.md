@@ -124,7 +124,7 @@ RUNBOOK.md              Mac mini setup, cron jobs, first deploy, day-to-day
 ## Run it locally
 
 ```sh
-python3 -m unittest discover -s agent/tests                       # 41 agent tests (pip install cvss to also check every CVSS vector)
+python3 -m unittest discover -s agent/tests                       # 42 agent tests (pip install cvss so the two CVSS reference checks run instead of skipping)
 (cd site && node test/cvss-parity.mjs && node test/stack-parsers.mjs)
 
 # a local copy of the data
