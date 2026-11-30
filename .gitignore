@@ -4,3 +4,4 @@ node_modules/
 __pycache__/
 *.pyc
 package-lock.json
+!site/test/fixtures/package-lock.json

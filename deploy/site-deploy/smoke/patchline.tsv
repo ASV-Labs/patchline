@@ -3,7 +3,14 @@ https://patchline.asv-labs.com/library	200	The library
 https://patchline.asv-labs.com/healthz	200	"ok":true
 https://patchline.asv-labs.com/styles.css	200	--paper
 https://patchline.asv-labs.com/internal/publish	405	
+https://patchline.asv-labs.com/api/stripe/webhook	405	
 https://patchline.asv-labs.com/hero/d/001.webp	200	
 https://patchline.asv-labs.com/fonts/archivo.woff2	200	
 https://patchline.asv-labs.com/today	200	
-https://patchline.asv-labs.com/sponsor	200	
+https://patchline.asv-labs.com/sponsor	200	Booked
+https://patchline.asv-labs.com/log	200	Brief emails
+https://patchline.asv-labs.com/stack-watch	200	pnpm
+https://patchline.asv-labs.com/privacy	200	Rate limiting
+https://patchline.asv-labs.com/a/GHSA-6wvf-77m9-58rm	200	Fix prompt for your coding agent
+https://patchline.asv-labs.com/a/GHSA-zzzz-zzzz-zzzz	404	
+https://patchline.asv-labs.com/brief/2026-01-01	404	

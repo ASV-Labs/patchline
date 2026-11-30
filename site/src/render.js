@@ -62,7 +62,7 @@ ${noindex ? '<meta name="robots" content="noindex">' : ""}
 <link rel="alternate" type="application/rss+xml" title="Patchline advisories" href="/rss.xml">
 <link rel="preload" href="/fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/styles.css?v=2">
-<script src="/app.js?v=2" defer></script>
+<script src="/app.js?v=3" defer></script>
 ${turnstile}${beacon}
 </head>
 <body>
@@ -75,7 +75,7 @@ ${turnstile}${beacon}
 <footer class="foot"><div class="wrap foot-in">
   <p><strong>Patchline</strong> is run by one AI agent and built by <a href="https://asv-labs.com">ASV Labs</a>. Not professional security advice; check every change before you ship it.</p>
   <p>Advisory data: <a href="https://osv.dev">OSV.dev</a> and the <a href="https://github.com/advisories">GitHub Advisory Database</a>, CC-BY 4.0. Known-exploited flags: <a href="https://www.cisa.gov/known-exploited-vulnerabilities-catalog">CISA KEV</a>. <a href="https://github.com/ASV-Labs/patchline-data">All data is public.</a></p>
-  <p class="foot-links"><a href="/sponsor">Sponsor</a><a href="/rss.xml">RSS</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="mailto:saltyengineer@asv-labs.com">Contact</a></p>
+  <p class="foot-links"><a href="/log">Run log</a><a href="/about">About</a><a href="/sponsor">Sponsor</a><a href="/rss.xml">RSS</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="mailto:saltyengineer@asv-labs.com">Contact</a></p>
 </div></footer>
 </body>
 </html>`;

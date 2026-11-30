@@ -17,7 +17,8 @@ from pathlib import Path
 
 from common import SEV_RANK, load_advisories, now_utc, parse_ts, pt_date, PT
 
-BATCH = 12
+BATCH = 24
+MAX_ATTEMPTS = 3  # an advisory whose copy was rejected this many times keeps the data-only copy and is not asked again
 
 
 def main() -> int:
@@ -29,13 +30,15 @@ def main() -> int:
     args.work.mkdir(parents=True, exist_ok=True)
 
     advs = load_advisories(args.data)
-    need = [f for f in advs.values() if not f.get("copy") or f["copy"].get("source") != "agent"]
+    att_p = args.data / "state" / "write_attempts.json"
+    attempts = json.loads(att_p.read_text()) if att_p.exists() else {}
+    need = [f for f in advs.values() if (not f.get("copy") or f["copy"].get("source") != "agent") and attempts.get(f["id"], 0) < MAX_ATTEMPTS]
     # newest and most severe first; the agent works the backlog down over its runs
     need.sort(key=lambda f: (parse_ts(f.get("published")) or now_utc(), SEV_RANK.get(f["severity"], 0), f["kev"]), reverse=True)
     batch = need[: args.batch]
 
-    morning = now_utc().astimezone(PT).hour < 9
-    social_due = morning and not (args.data / "social" / f"{pt_date()}.json").exists()
+    # the social line goes with today's brief, which the first run of the day after 05:00 builds
+    social_due = now_utc().astimezone(PT).hour >= 5 and not (args.data / "social" / f"{pt_date()}.json").exists()
 
     pending = {"asked_at": now_utc().isoformat(), "ids": [f["id"] for f in batch], "social": social_due}
     (args.work / "pending.json").write_text(json.dumps(pending, indent=2) + "\n")

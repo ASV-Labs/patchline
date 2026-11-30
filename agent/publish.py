@@ -83,7 +83,9 @@ def apply_model_output(data: Path, work: Path, out_file: Path | None, advs: dict
         try:
             copy, notes = validate_item(it, f)
         except Reject as e:
-            rec["rejected"].append({"id": iid, "reason": str(e)})
+            # keep what was rejected (as data, cut short) so the reason can be checked; it is never published as copy
+            sample = {k: str(it.get(k, ""))[:240] for k in ("headline", "plain", "who") if isinstance(it, dict)}
+            rec["rejected"].append({"id": iid, "reason": str(e), "text": sample})
             continue
         copy["written_at"] = now_utc().isoformat()
         copy["writer"] = writer
@@ -94,6 +96,17 @@ def apply_model_output(data: Path, work: Path, out_file: Path | None, advs: dict
             rec["notes"].append({"id": iid, "notes": notes})
     for iid in sorted(asked - seen):
         rec["rejected"].append({"id": iid, "reason": "no copy returned"})
+    # count attempts per advisory, so one the validator keeps rejecting stops taking a batch slot every run
+    att_p = data / "state" / "write_attempts.json"
+    attempts = json.loads(att_p.read_text()) if att_p.exists() else {}
+    for r in rec["rejected"]:
+        # only the validator's rejections count; a reply that skipped an item isn't that advisory's fault
+        if r["id"] in asked and r.get("reason") not in ("no copy returned", "not asked for, or duplicate"):
+            attempts[r["id"]] = attempts.get(r["id"], 0) + 1
+    for iid in rec["written"]:
+        attempts.pop(iid, None)
+    att_p.parent.mkdir(exist_ok=True)
+    att_p.write_text(json.dumps(attempts, indent=1, sort_keys=True) + "\n")
     if pending.get("social") and isinstance(obj, dict) and "social" in obj:
         try:
             social = validate_social(obj["social"], None)
@@ -124,9 +137,14 @@ def sort_key(f: dict):
     return (parse_ts(f.get("published")) or now_utc(), SEV_RANK.get(f["severity"], 0))
 
 
-def build_brief(advs: dict, date: str, hardening: list, social: str | None) -> tuple[dict, dict]:
+def build_brief(advs: dict, date: str, hardening: list, social: str | None, since: dt.datetime | None = None) -> tuple[dict, dict]:
+    """New = first seen by Patchline since the previous brief (24 hours if there is none) and published in the
+    last 30 days. Using first_seen, not the feed's publish date, means an advisory that reaches OSV late, or
+    arrives while a run failed, still makes the next brief instead of never appearing in one."""
     now = now_utc()
-    new = [f for f in advs.values() if (p := parse_ts(f.get("published"))) and now - p <= dt.timedelta(hours=24)]
+    since = since or now - dt.timedelta(hours=24)
+    new = [f for f in advs.values() if (s := parse_ts(f.get("first_seen"))) and s > since
+           and (p := parse_ts(f.get("published"))) and now - p <= dt.timedelta(days=30)]
     new.sort(key=lambda f: (f["kev"], SEV_RANK.get(f["severity"], 0)), reverse=True)
     recent = [f for f in advs.values() if (p := parse_ts(f.get("published"))) and now - p <= dt.timedelta(days=14)]
     recent.sort(key=lambda f: (f["kev"], SEV_RANK.get(f["severity"], 0), parse_ts(f["published"])), reverse=True)
@@ -136,6 +154,7 @@ def build_brief(advs: dict, date: str, hardening: list, social: str | None) -> t
     brief = {
         "date": date,
         "generated_at": now.isoformat(),
+        "new_since": since.isoformat(),
         "quiet": not new,
         "new": [f["id"] for f in new],
         "top": top["id"] if top else None,
@@ -159,6 +178,22 @@ def git(data: Path, *args: str, check: bool = True) -> str:
     if check and r.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed: {r.stderr.strip()[:300]}")
     return r.stdout.strip()
+
+
+def push(data: Path) -> None:
+    """Push the run commit. If origin moved (a person committed to patchline-data), rebase onto it
+    and try again, instead of failing every run until someone resolves it by hand."""
+    for attempt in range(3):
+        r = subprocess.run(["git", "-C", str(data), "push", "-q", "origin", "HEAD:main"], capture_output=True, text=True)
+        if r.returncode == 0:
+            return
+        git(data, "fetch", "-q", "origin")
+        rb = subprocess.run(["git", "-C", str(data), "rebase", "-q", "origin/main"], capture_output=True, text=True,
+                            env=dict(os.environ, GIT_COMMITTER_NAME=AGENT_NAME, GIT_COMMITTER_EMAIL=AGENT_EMAIL))
+        if rb.returncode != 0:
+            subprocess.run(["git", "-C", str(data), "rebase", "--abort"], capture_output=True)
+            raise RuntimeError("push rejected and the run commit conflicts with origin/main; resolve by hand: " + rb.stderr.strip()[:200])
+    raise RuntimeError("push failed 3 times: " + r.stderr.strip()[:200])
 
 
 def signal_worker(url: str, key: bytes, payload: dict) -> tuple[int, str]:
@@ -190,6 +225,8 @@ def main() -> int:
     ap.add_argument("--force-brief", action="store_true", help="build today's brief even outside the morning window")
     ap.add_argument("--run-label", default="scheduled")
     ap.add_argument("--writer", default="patchline-agent (Hermes)", help="who wrote the copy in this reply; shown on the site")
+    ap.add_argument("--wait-for-reply", type=int, default=0, metavar="SECONDS",
+                    help="if copy was asked for and no reply exists yet, wait up to this long for it (slow model runs)")
     args = ap.parse_args()
 
     started = now_utc()
@@ -209,6 +246,14 @@ def main() -> int:
     pending_p = args.work / "pending.json"
     asked_at = parse_ts(json.loads(pending_p.read_text()).get("asked_at")) if pending_p.exists() else None
     out = args.output_file or newest_output(args.output_dir, asked_at)
+    if out is None and not args.output_file and pending_p.exists() and args.wait_for_reply > 0:
+        asked_ids = json.loads(pending_p.read_text()).get("ids") or []
+        deadline = time.time() + args.wait_for_reply
+        while asked_ids and out is None and time.time() < deadline:
+            time.sleep(20)
+            out = newest_output(args.output_dir, asked_at)
+        if out is not None:
+            rec["notes"].append({"id": "run", "notes": [f"waited {int(args.wait_for_reply - (deadline - time.time()))}s for the writer's reply"]})
     social = apply_model_output(args.data, args.work, out, advs, rec, args.writer)
     rec["writer"] = args.writer if rec["written"] else None
 
@@ -230,26 +275,37 @@ def main() -> int:
     watched = sum(len(n) for eco in wl["layers"].values() for n in eco.values())
     aliases = {}
     for f in advs.values():
-        for a in set(f.get("aliases", [])) | {f.get("osv_id")}:
+        for a in set(f.get("aliases", [])) | set(f.get("parts") or {}) | {f.get("osv_id")}:
             if a and a != f["id"]:
                 aliases[a] = f["id"]
+    for f in load_advisories(args.data, include_retired=True).values():
+        if f.get("moved_to") and f["moved_to"] in advs:
+            aliases.setdefault(f["id"], f["moved_to"])  # old links keep working
     (args.data / "aliases.json").write_text(json.dumps(aliases, sort_keys=True, separators=(",", ":")) + "\n")
-    (args.data / "index.json").write_text(json.dumps({"generated_at": now_utc().isoformat(), "count": len(rows), "watched": watched, "advisories": rows},
+    written = sum(1 for r in rows if r["agent_written"])
+    (args.data / "index.json").write_text(json.dumps({"generated_at": now_utc().isoformat(), "count": len(rows), "watched": watched,
+                                                      "agent_written": written, "awaiting_copy": len(rows) - written, "advisories": rows},
                                                      ensure_ascii=False, separators=(",", ":")) + "\n")
 
     hardening = json.loads((HERE / "hardening.json").read_text())
     (args.data / "hardening.json").write_text(json.dumps(hardening, indent=2, ensure_ascii=False) + "\n")
-    morning = started.astimezone(PT).hour < 9 or args.force_brief
+    # Today's brief is built by the first run of the Pacific day that gets this far (normally 05:50), so one
+    # failed run no longer means no brief. It is emailed only before 14:00 Pacific; a later build is published
+    # on the site and in RSS without an email. Every run before 14:00 asks the Worker to send today's brief:
+    # the Worker sends it once, and retries a send that failed.
+    local_hour = started.astimezone(PT).hour
     brief_p = args.data / "briefs" / f"{date}.json"
-    send_brief = False
-    if morning and not brief_p.exists():
-        brief, soc = build_brief(advs, date, hardening, social)
+    send_brief = brief_p.exists() and local_hour < 14
+    if not brief_p.exists() and (local_hour >= 5 or args.force_brief):
+        prev_dates = sorted(p.stem for p in (args.data / "briefs").glob("*.json") if re.fullmatch(r"\d{4}-\d{2}-\d{2}", p.stem) and p.stem < date) if (args.data / "briefs").exists() else []
+        since = parse_ts(json.loads((args.data / "briefs" / f"{prev_dates[-1]}.json").read_text()).get("generated_at")) if prev_dates else None
+        brief, soc = build_brief(advs, date, hardening, social, since)
         brief_p.parent.mkdir(exist_ok=True)
         brief_p.write_text(json.dumps(brief, indent=2) + "\n")
         (args.data / "social").mkdir(exist_ok=True)
         (args.data / "social" / f"{date}.json").write_text(json.dumps(soc, indent=2, ensure_ascii=False) + "\n")
-        rec["brief"] = {"date": date, "quiet": brief["quiet"], "new": len(brief["new"])}
-        send_brief = True
+        rec["brief"] = {"date": date, "quiet": brief["quiet"], "new": len(brief["new"]), "email": "requested" if local_hour < 14 else "skipped: built after 14:00 PT"}
+        send_brief = local_hour < 14
     briefs = sorted(p.stem for p in (args.data / "briefs").glob("*.json") if re.fullmatch(r"\d{4}-\d{2}-\d{2}", p.stem)) if (args.data / "briefs").exists() else []
     (args.data / "briefs" / "index.json").parent.mkdir(exist_ok=True)
     (args.data / "briefs" / "index.json").write_text(json.dumps({"dates": briefs[::-1][:400]}) + "\n")
@@ -269,12 +325,14 @@ def main() -> int:
     git(args.data, "add", "-A")
     if git(args.data, "status", "--porcelain"):
         msg = (f"run {rec['run_id']}: {rec['collect'].get('new', 0)} new, {len(rec['written'])} written" + (f" by {rec['writer']}" if rec.get("writer") else "") + ", "
-               f"{len(rec['rejected'])} rejected" + (", brief " + date if send_brief else ""))
+               f"{len(rec['rejected'])} rejected" + (", brief " + date if "brief" in rec else ""))
         git(args.data, "commit", "-q", "-m", msg)
     sha = git(args.data, "rev-parse", "HEAD")
     result = {"run_id": rec["run_id"], "sha": sha, "written": len(rec["written"]), "rejected": len(rec["rejected"])}
     if not args.no_push:
-        git(args.data, "push", "-q", "origin", "HEAD:main")
+        push(args.data)
+        sha = git(args.data, "rev-parse", "HEAD")
+        result["sha"] = sha
         result["pushed"] = True
     if not args.no_signal and not args.no_push:
         key = args.key_file.read_text().strip().encode() if args.key_file.exists() else b""
