@@ -232,7 +232,7 @@ function heroSection(pk, lastRun, idx) {
       <p class="ch-label"><i></i><span data-n="01 / ">Exposure</span></p>
       <h1>You shipped with AI. You inherited hundreds of packages.</h1>
       <p class="hero-body">Next.js, Supabase, Stripe, the AI SDKs, MCP. When one of them gets a security hole, nobody tells you. Patchline does.</p>
-      <p class="hero-body">Free: check your lockfile against every known advisory in seconds, and get a short 6 a.m. email when a new one hits your stack.</p>
+      <p class="hero-body">Free: check your lockfile against every known advisory in seconds, and get a short 6 a.m. email when a new one hits the vibe-coding stack.</p>
       <p class="hero-cue" aria-hidden="true">Scroll ↓</p>
     </div></div></div>
     <div class="hero-chapter ch-2" data-ch="2">${kf(2, "The same developer, hood down, upright in flat gray pre-dawn light, reading the screen", false)}<div class="wrap"><div class="hero-copy">
@@ -297,13 +297,22 @@ function subscribeForm(env, state) {
     : state === "confirmed" ? `<p class="note ok" role="status">You're subscribed. The next brief arrives at 6 a.m. Pacific.</p>`
     : state === "cap" ? `<p class="note warn" role="status">Today's confirmation emails are used up (we're on a free email plan). Try again tomorrow, or follow the <a href="/rss.xml">RSS feed</a>.</p>`
     : state === "bad" ? `<p class="note warn" role="status">That email address doesn't look right.</p>`
+    : state === "human" ? `<p class="note warn" role="status">We couldn't confirm you're human. Complete the check below and try again.</p>`
     : state === "slow" ? `<p class="note warn" role="status">Too many attempts. Try again in an hour.</p>` : "";
+  // After a confirm (or a signup), say so in place of the form: an empty form with a small note under it reads as "nothing happened".
+  if (state === "confirmed" || state === "check") {
+    const head = state === "confirmed" ? "You're subscribed." : "Check your inbox.";
+    const body = state === "confirmed" ? "The next brief arrives at 6 a.m. Pacific. Every email has a one-click unsubscribe link."
+      : "We sent a confirmation link. It works once, for 7 days. No email? Check spam, or sign up again tomorrow.";
+    return `<div class="sub-form sub-done" role="status"><p class="sub-done-h">${head}</p><p>${body}</p></div>`;
+  }
   const ts = env && env.TURNSTILE_SITEKEY ? `<div class="cf-turnstile" data-sitekey="${esc(env.TURNSTILE_SITEKEY)}"></div>` : "";
   return `<form class="sub-form" method="post" action="/subscribe">
+    ${msg}
     <label for="email">Email</label>
     <div class="form-row"><input id="email" name="email" type="email" autocomplete="email" required maxlength="254"><button class="primary" type="submit">Get the brief</button></div>
     <input type="text" name="website" class="hp" tabindex="-1" autocomplete="off" aria-hidden="true">
-    ${ts}${msg}
+    ${ts}
     <p class="fine">Double opt-in. We store your email address, whether you've confirmed, and when, plus a one-way hash of your IP address for rate limiting. <a href="/privacy">Privacy</a> has the details.</p>
   </form>`;
 }
@@ -705,7 +714,7 @@ async function subscribe(request, env, url) {
   if (email.length > 254 || !EMAIL_RE.test(email)) return back("bad");
   if (env.TURNSTILE_SECRET) {
     const ok = await turnstileOk(env, (form.get("cf-turnstile-response") || "").toString(), request.headers.get("cf-connecting-ip"));
-    if (!ok) return back("bad");
+    if (!ok) return back("human");
   }
   if (!(await rateOk(env, request, "subscribe", 5, 3600))) return back("slow");
   const existing = await env.DB.prepare("SELECT status, token FROM subscribers WHERE email = ?").bind(email).first();
