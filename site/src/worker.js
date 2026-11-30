@@ -327,7 +327,7 @@ async function briefPage(env, date) {
   ${brief.new.length ? `<h2 class="section-h">New</h2>${advisoryTable(brief.new.map((id) => byId[id]).filter(Boolean))}` : ""}
   ${top ? `<h2 class="section-h">Most serious this fortnight</h2><p class="headline"><a href="/a/${encodeURIComponent(top.id)}">${esc(top.headline)}</a></p><p class="meta">${urgencyBadge(top.urgency)} <span class="mono">${esc(pkgLine(top))}</span></p>` : ""}
   ${check ? `<h2 class="section-h">Hardening check: ${esc(check.title)}</h2><p>${esc(check.why)}</p><pre class="prompt" id="bp">${esc(check.prompt)}</pre><button class="copy" data-copy="bp" type="button">Copy prompt</button>` : ""}
-  ${sponsor ? `<p class="sponsor">Sponsor: <a href="${esc(sponsor.url)}" rel="sponsored noopener">${esc(sponsor.name)}</a>, ${esc(sponsor.line)}</p>` : ""}
+  ${sponsor ? `<p class="sponsor">Sponsor: <a href="${esc(safeHref(sponsor.url, "#"))}" rel="sponsored noopener">${esc(sponsor.name)}</a>, ${esc(sponsor.line)}</p>` : ""}
   <nav class="pager">${dates[i + 1] ? `<a href="/brief/${dates[i + 1]}">← ${esc(fmtDate(dates[i + 1]))}</a>` : "<span></span>"}${i > 0 ? `<a href="/brief/${dates[i - 1]}">${esc(fmtDate(dates[i - 1]))} →</a>` : ""}</nav>
   </section>`;
   return html(200, renderPage({ title: `Patchline brief, ${fmtDate(date)}`, description: brief.quiet ? "Quiet day on the vibe-coding stack, plus today's hardening check." : `${brief.new.length} new advisories for the vibe-coding stack.`, path: `/brief/${date}`, body, env }));
@@ -340,9 +340,10 @@ async function advisoryPage(env, id) {
   if (f.moved_to && /^[A-Za-z0-9-]{6,64}$/.test(f.moved_to)) return Response.redirect(`${SITE}/a/${encodeURIComponent(f.moved_to)}`, 301);
   if (f.withdrawn) {
     return html(410, renderPage({ title: `${f.id} withdrawn | Patchline`, path: `/a/${f.id}`, noindex: true, env, body: `<section class="wrap narrow"><h1 class="display">Withdrawn by the source.</h1>
-    <p>${esc(f.id)} was withdrawn upstream, so it's no longer in the library. <a href="${esc((f.source && f.source.url) || "https://osv.dev")}" rel="noopener">The source record</a> says why.</p></section>` }));
+    <p>${esc(f.id)} was withdrawn upstream, so it's no longer in the library. <a href="${esc(safeHref(f.source && f.source.url, "https://osv.dev"))}" rel="noopener">The source record</a> says why.</p></section>` }));
   }
   const c = f.copy || {};
+  const refs = (f.references || []).filter((r) => r && safeHref(r.url));
   const sevNote = f.severity_source && !String(f.severity_source).startsWith("feed")
     ? `<p class="fine">The feed gives no severity label for this one. Patchline scored it from the feed's CVSS vector (${esc(f.severity_source.replace(/ \(.*\)$/, ""))}).</p>` : "";
   const writer = c.source === "agent" ? `Written by ${esc(c.writer || "the Patchline agent")}, checked by the validator.` : "Plain copy from feed data only; the agent hasn't written this one yet.";
@@ -359,11 +360,11 @@ async function advisoryPage(env, id) {
   <h2 class="section-h">Facts from the feed</h2>
   <table class="facts"><thead><tr><th scope="col">Package</th><th scope="col">Registry</th><th scope="col">Introduced</th><th scope="col">Fixed</th></tr></thead><tbody>${rows}</tbody></table>
   ${f.cvss ? `<p class="fine mono">CVSS ${esc(f.cvss)}</p>` : ""}${sevNote}
-  <p class="fine">Published ${esc(fmtDate(f.published))}${f.first_seen ? `, first seen by Patchline ${esc(fmtDate(f.first_seen))}` : ""}${f.modified ? `, last changed upstream ${esc(fmtDate(f.modified))}` : ""}. Sources: <a href="${esc((f.source && f.source.url) || "https://osv.dev")}" rel="noopener">${esc((f.source && f.source.name) || "OSV.dev")}</a>; CISA's known-exploited list, rechecked on every run.</p>
+  <p class="fine">Published ${esc(fmtDate(f.published))}${f.first_seen ? `, first seen by Patchline ${esc(fmtDate(f.first_seen))}` : ""}${f.modified ? `, last changed upstream ${esc(fmtDate(f.modified))}` : ""}. Sources: <a href="${esc(safeHref(f.source && f.source.url, "https://osv.dev"))}" rel="noopener">${esc((f.source && f.source.name) || "OSV.dev")}</a>; CISA's known-exploited list, rechecked on every run.</p>
   <h2 class="section-h">Source summary</h2>
   <blockquote class="source"><p>${esc(f.feed_summary || "")}</p>${f.feed_details ? `<details><summary>Full source text</summary><div class="source-text">${esc(f.feed_details).replace(/\n/g, "<br>")}</div></details>` : ""}</blockquote>
-  <p class="fine">Source: <a href="${esc(f.source.url)}" rel="noopener">${esc(f.source.name)}</a>, licensed CC-BY 4.0. ${writer}</p>
-  ${f.references.length ? `<h2 class="section-h">References</h2><ul class="refs">${f.references.map((r) => `<li><a href="${esc(r.url)}" rel="noopener nofollow">${esc(shortUrl(r.url))}</a> <span class="sub">${esc(r.type.toLowerCase())}</span></li>`).join("")}</ul>` : ""}
+  <p class="fine">Source: <a href="${esc(safeHref(f.source && f.source.url, "https://osv.dev"))}" rel="noopener">${esc(f.source.name)}</a>, licensed CC-BY 4.0. ${writer}</p>
+  ${refs.length ? `<h2 class="section-h">References</h2><ul class="refs">${refs.map((r) => `<li><a href="${esc(safeHref(r.url))}" rel="noopener nofollow">${esc(shortUrl(r.url))}</a> <span class="sub">${esc(String(r.type || "web").toLowerCase())}</span></li>`).join("")}</ul>` : ""}
   </article>`;
   return html(200, renderPage({ title: `${c.headline || f.id} | Patchline`, description: (c.plain || f.feed_summary || "").slice(0, 160), path: `/a/${f.id}`, body, env }));
 }
@@ -923,7 +924,7 @@ function renderBriefEmail(brief, idx, checks, sponsor) {
   let h = brief.quiet ? `<p><strong>Nothing new in the last 24 hours.</strong> No new advisories hit the watched packages. Quiet days are normal.</p>` : `<p><strong>${news.length} new advisor${news.length === 1 ? "y" : "ies"}</strong></p>${news.map(line).join("")}`;
   if (top) h += `<p style="margin-top:24px;font:bold 12px ui-monospace,monospace;text-transform:uppercase;letter-spacing:.06em">Most serious this fortnight</p>${line(top)}`;
   if (check) h += `<p style="margin-top:24px;font:bold 12px ui-monospace,monospace;text-transform:uppercase;letter-spacing:.06em">Today's hardening check</p><p><strong>${esc(check.title)}.</strong> ${esc(check.why)} <a href="${SITE}/brief/${brief.date}" style="color:#C2410C">Get the prompt</a></p>`;
-  if (sponsor) h += `<p style="margin-top:24px;font-size:14px;color:#555">Sponsor: <a href="${esc(sponsor.url)}" style="color:#555">${esc(sponsor.name)}</a>, ${esc(sponsor.line)}</p>`;
+  if (sponsor) h += `<p style="margin-top:24px;font-size:14px;color:#555">Sponsor: <a href="${esc(safeHref(sponsor.url, SITE))}" style="color:#555">${esc(sponsor.name)}</a>, ${esc(sponsor.line)}</p>`;
   const t = [brief.quiet ? "Nothing new in the last 24 hours. Quiet days are normal." : `${news.length} new:`, ...news.map((a) => `- ${a.headline}\n  ${SITE}/a/${a.id}`), top ? `\nMost serious this fortnight:\n- ${top.headline}\n  ${SITE}/a/${top.id}` : "", check ? `\nToday's check: ${check.title}\n${SITE}/brief/${brief.date}` : "", sponsor ? `\nSponsor: ${sponsor.name}, ${sponsor.line} ${sponsor.url}` : ""].join("\n");
   return { subject, htmlBody: h, textBody: t };
 }
@@ -977,6 +978,15 @@ function customField(session, key) {
   return v.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
 }
 
+// Links that come from data (feed references, source records, sponsor URLs) are rendered only when they are
+// http(s). Escaping stops markup injection, but not a javascript: or data: URL in an href.
+function safeHref(u, fallback = "") {
+  try {
+    const x = new URL(String(u || ""));
+    return x.protocol === "https:" || x.protocol === "http:" ? x.toString() : fallback;
+  } catch (_) { return fallback; }
+}
+
 function cleanSponsorUrl(u) {
   u = (u || "").trim();
   if (u && !/^https?:\/\//i.test(u)) u = `https://${u}`;
@@ -1022,7 +1032,17 @@ async function stripeWebhook(request, env, ctx) {
       return json(200, { ok: true, order: "recorded" });
     }
     if (ev.type === "charge.refunded" && typeof o.payment_intent === "string") {
-      await env.DB.prepare("UPDATE sponsor_orders SET status = 'refunded', reviewed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE payment_intent = ?").bind(o.payment_intent).run();
+      // Only a full refund pulls the slot. A partial refund leaves the order as it is (the money side is Cole's,
+      // from Stripe's own amounts).
+      const full = o.refunded === true || (Number(o.amount_refunded) > 0 && Number(o.amount_refunded) >= Number(o.amount));
+      if (!full) return json(200, { ok: true, order: "partial refund, unchanged" });
+      const up = await env.DB.prepare("UPDATE sponsor_orders SET status = 'refunded', reviewed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE payment_intent = ? AND status != 'refunded'").bind(o.payment_intent).run();
+      if (!up.meta || !up.meta.changes) {
+        // No matching order (a refund on another product, or the order event hasn't arrived): don't use up the
+        // event id, so a redelivery from Stripe is processed once the order exists.
+        await env.DB.prepare("DELETE FROM stripe_events WHERE id = ?").bind(ev.id.slice(0, 100)).run();
+        return json(200, { ok: true, ignored: "no matching order" });
+      }
       return json(200, { ok: true, order: "refunded" });
     }
     return json(200, { ok: true, ignored: ev.type });
