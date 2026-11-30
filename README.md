@@ -9,9 +9,7 @@
   <a href="https://github.com/ASV-Labs/patchline-data">Public data</a>
 </p>
 
-![Patchline front page: a masthead with the day's lead advisory, today's hardening check, and Stack Watch](docs/screenshots/home.png)
-
-> Screenshots below are from before the Nov 29 night-desk redesign and audit fixes; they will be retaken from production after the deploy.
+![Patchline front page: the night-desk hero, "You shipped with AI. You inherited hundreds of packages.", with the free lockfile check and the 6 a.m. brief](docs/screenshots/home.png)
 
 ## What Patchline is
 
@@ -31,13 +29,13 @@ All of it is run by one agent on a schedule. A person approves sponsor lines wit
 
 Paste or drop a lockfile (npm, pnpm, yarn v1 or berry, bun, uv, poetry, Pipfile) or a `package.json` or `requirements.txt` and see which advisories affect the exact versions you ship. The file is parsed in your browser; only package names and versions are sent, checked against [OSV.dev](https://osv.dev), and not kept. Every hit is rated and ranked together, including old advisories outside Patchline's library, which link to OSV.dev with their severity and fixed version. Big lockfiles go in batches of 300 (up to 3,000 packages), direct dependencies first.
 
-![Stack Watch results for a stock Next.js 15.4 app: three "Patch now" remote code execution advisories at the top, each with its fixed versions](docs/screenshots/stack-watch.png)
+![Stack Watch on a real Next.js 15.4 lockfile: 6 of 120 packages have known advisories, 4 to patch now and 22 to patch this week, each with its fixed versions and a link to its fix prompt](docs/screenshots/stack-watch.png)
 
 ## Every advisory, in plain English
 
 | Advisory page | Library |
 |---|---|
-| ![An advisory page: verdict headline, urgency, plain-English explanation, who's exposed, the data-only fix prompt with a copy button, and the facts table from the feed](docs/screenshots/advisory.png) | ![The library: every advisory from the last 90 days as a ruled index, filterable by layer and severity](docs/screenshots/library.png) |
+| ![An advisory page for the critical Next.js image-optimizer RCE: Patch now, who's exposed, the data-only fix prompt with a copy button, the facts table and CVSS vector from the feed, and the source summary](docs/screenshots/advisory.png) | ![The library: every advisory from the last 90 days as a ruled index, filterable by layer and severity](docs/screenshots/library.png) |
 
 ## How the agent runs the business
 
